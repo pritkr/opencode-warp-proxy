@@ -92,14 +92,15 @@ ensure_privoxy_conf() {
     desired="$(cat << EOF
 listen-address 127.0.0.1:${PRIVOXY_PORT}
 forward-socks5 / 127.0.0.1:${WARP_PORT} .
+forwarded-connect-retries 3
 toggle 1
 enable-remote-toggle 0
 enable-remote-http-toggle 0
 enable-edit-actions 0
 buffer-limit 4096
-keep-alive-timeout 5
+keep-alive-timeout 300
 connection-sharing 0
-socket-timeout 30
+socket-timeout 300
 EOF
 )"
     if [[ ! -f "$PRIVOXY_CONF" ]] || [[ "$(cat "$PRIVOXY_CONF" 2>/dev/null)" != "$desired" ]]; then
