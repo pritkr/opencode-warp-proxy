@@ -282,6 +282,7 @@ warp_apply_proxy() {
     "$WARP_CLI" proxy port "${WARP_PORT}" >/dev/null 2>&1 || "$WARP_CLI" set-proxy-port "${WARP_PORT}" >/dev/null 2>&1 || true
     "$WARP_CLI" tunnel protocol set MASQUE >/dev/null 2>&1 || true
     "$WARP_CLI" tunnel masque-options set h3-with-h2-fallback >/dev/null 2>&1 || true
+    "$WARP_CLI" debug high-timeouts enable >/dev/null 2>&1 || true
     "$WARP_CLI" connect >/dev/null 2>&1 || true
 }
 

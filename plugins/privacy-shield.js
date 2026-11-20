@@ -13,6 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import http from "node:http";
 import { execFile } from "node:child_process";
 
 // ---------------------------------------------------------------------------
@@ -323,8 +324,24 @@ export default {
   id: "privacy.shield",
   async setup(ctx) {
     const isService = process.argv.includes("--service");
-    const isProbing = (process.env.OPENCODE_PROXY_PROBING === "1") || isProxyLockedOrProbing() || process.argv.includes("--stdio") || process.argv.includes("run");
+    const isProbing = (process.env.OPENCODE_PROXY_PROBING === "1") || isProxyLockedOrProbing() || process.argv.includes("--stdio");
     log(`Privacy Shield initialized (probing: ${isProbing ? "yes" : "no"}, service: ${isService ? "yes" : "no"}, auto-resume: ${AUTO_RESUME_ENABLED ? "on" : "off"})`);
+
+    // Keep WARP SOCKS5 tunnel active to prevent MASQUE 5s idle timeouts and 500 errors
+    const heartbeatInterval = isService ? setInterval(() => {
+      try {
+        const req = http.request({
+          host: "127.0.0.1",
+          port: 8118,
+          method: "HEAD",
+          path: "http://cloudflare.com/cdn-cgi/trace",
+          timeout: 1500
+        });
+        req.on("error", () => {});
+        req.end();
+      } catch (e) {}
+    }, 3500) : null;
+    heartbeatInterval?.unref?.();
 
     if (ctx.session?.hook) {
       await ctx.session.hook("model.request", (event) => {
@@ -395,8 +412,6 @@ export default {
         });
       }
     }
-
-    const isService = process.argv.includes("--service");
 
     if (!isProbing && isService && ctx.event?.subscribe) {
       try { SHARED.controller?.abort(); } catch (e) {}
