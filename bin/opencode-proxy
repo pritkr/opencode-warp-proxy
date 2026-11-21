@@ -374,29 +374,50 @@ trigger_fresh_registration() {
     trigger_key_rotation
 }
 
+bump_salt() {
+    local salt
+    salt=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
+    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+    cat <<EOF > "${CONFIG_DIR}/identity.json" 2>/dev/null || true
+{
+  "salt": "${salt}",
+  "clientId": "cli",
+  "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")"
+}
+EOF
+}
+
 test_ip_quota() {
-    local test_out
-    local rc=0
-    local max_probe_retries=2
-    local probe_try=1
+    local salt
+    salt=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
+    local proj_id="${salt:0:40}"
+    local raw_resp
+    local http_code
+    local resp_body
 
-    while [[ $probe_try -le $max_probe_retries ]]; do
-        rc=0
-        test_out=$(OPENCODE_PROXY_PROBING=1 "$OPENCODE_BIN" run --standalone --archived --log-level error -m opencode/deepseek-v4.1-flash-free "1+1" 2>&1) || rc=$?
-        if [[ $rc -eq 0 ]] && ! printf '%s' "$test_out" | grep -qi -E "Free usage limit reached|used today's free messages"; then
-            return 0
-        fi
-        if printf '%s' "$test_out" | grep -qi -E "Free usage limit reached|used today's free messages"; then
-            return 1
-        fi
-        if [[ $probe_try -lt $max_probe_retries ]]; then
-            sleep 1
-        fi
-        probe_try=$((probe_try + 1))
-    done
+    raw_resp=$(curl -s -w "\nHTTP_STATUS:%{http_code}" \
+        --max-time 6 --connect-timeout 3 \
+        -x "${PRIVOXY_URL}" \
+        -X POST "https://opencode.ai/inference/openai/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer public" \
+        -H "User-Agent: opencode/latest/2.3.2/cli" \
+        -H "x-opencode-client: cli" \
+        -H "x-opencode-project: ${proj_id}" \
+        -H "x-opencode-session-id: ses_${salt}" \
+        -d '{"model": "deepseek-v4.1-flash-free", "max_tokens": 1, "messages": [{"role": "user", "content": "1"}]}' 2>&1 || true)
 
+    http_code=$(printf '%s' "$raw_resp" | grep -o 'HTTP_STATUS:[0-9]*' | cut -d: -f2 || echo "000")
+    resp_body=$(printf '%s' "$raw_resp" | sed '/HTTP_STATUS:/d' || true)
+
+    if [[ "$http_code" == "200" ]]; then
+        return 0
+    fi
+    if [[ "$http_code" == "429" ]] || printf '%s' "$resp_body" | grep -qi -E "Free usage limit reached|FreeUsageLimitError|used today's free messages"; then
+        return 1
+    fi
     local err_summary
-    err_summary=$(printf '%s' "$test_out" | grep -iE "ECONNRESET|500|502|503|refused|error" | head -n 1)
+    err_summary=$(printf '%s' "$resp_body" | grep -iE "ECONNRESET|500|502|503|refused|error" | head -n 1)
     if [[ -n "$err_summary" ]]; then
         echo -n " [detail: $err_summary] " >&2
     fi
@@ -405,7 +426,7 @@ test_ip_quota() {
 
 # Actively probes the egress IP against OpenCode and auto-rotates if the IP is already exhausted
 ensure_unexhausted_ip() {
-    local max_attempts="${1:-5}"
+    local max_attempts="${1:-12}"
     local attempt=1
     local rc=0
 
@@ -445,8 +466,9 @@ ensure_unexhausted_ip() {
             echo "⚠️ EXHAUSTED by another user in region."
             if [[ $attempt -lt $max_attempts ]]; then
                 echo "      Rotating to fresh Cloudflare WARP IP..."
+                bump_salt
                 trigger_key_rotation || true
-                sleep 0.5
+                sleep 0.8
             fi
             attempt=$((attempt + 1))
         fi
@@ -520,35 +542,28 @@ disable_proxy() {
 
 rotate_ip() {
     local force_new_reg="${1:-false}"
-    acquire_lock 35
+    acquire_lock 45
     trap 'release_lock' EXIT INT TERM
     echo "==> Rotating Cloudflare WARP IP & Telemetry Salt..."
     OLD_IP=$(get_proxy_ip)
     echo "  - Previous IP: ${OLD_IP}"
     
     # 1. Bump rotation salt
-    RANDOM_SALT=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
-    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
-    cat <<EOF > "${CONFIG_DIR}/identity.json" 2>/dev/null || true
-{
-  "salt": "${RANDOM_SALT}",
-  "clientId": "cli",
-  "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")"
-}
-EOF
+    bump_salt
 
     # 2. Rotate WARP key
     trigger_key_rotation || true
     sleep 0.5
 
     # 3. Verify unexhausted IP
-    if ! ensure_unexhausted_ip 5; then
+    if ! ensure_unexhausted_ip 12; then
         echo "  [!] IP rotation finished, but the quota could not be verified."
         release_lock
         trap - EXIT INT TERM
         return 1
     fi
     NEW_IP=$(get_proxy_ip)
+    RANDOM_SALT=$(grep salt "${CONFIG_DIR}/identity.json" 2>/dev/null | cut -d: -f2 | tr -d '", ' || echo "unknown")
     echo "  - Verified Clean IP: ${NEW_IP}"
     echo "  - Fresh Salt:        ${RANDOM_SALT}"
     echo "✓ IP & salt rotation complete"

@@ -252,7 +252,7 @@ async function runProxyRotate(force = false) {
   log(`Executing ${proxyBin} rotate...`);
 
   activeRotatePromise = new Promise((resolve) => {
-    execFile(proxyBin, ["rotate"], { timeout: 25000 }, (error, stdout, stderr) => {
+    execFile(proxyBin, ["rotate"], { timeout: 50000 }, (error, stdout, stderr) => {
       activeRotatePromise = null;
       lastRotateTime = Date.now();
       if (error) {
@@ -392,16 +392,18 @@ export default {
       if (!isProbing) {
         await ctx.session.hook("retry", async (event) => {
           if (!event) return;
-          if (isProxyLockedOrProbing()) {
-            log("Proxy locked or probing; skipping retry rotate.");
-            return;
-          }
           const err = event.error;
           if (isQuotaOrRateLimitError(err)) {
-            log(`Detected rate limit in thread (session: ${event.sessionID}, attempt: ${event.attempt}). Executing proxy rotate...`);
-            
-            await runProxyRotate(true);
-            cleanSQLiteErrors();
+            log(`Detected rate limit in thread (session: ${event.sessionID}, attempt: ${event.attempt}).`);
+
+            if (isProxyLockedOrProbing()) {
+              log("Proxy locked or rotation in progress; waiting for release...");
+              await waitForLockRelease(35000);
+            } else {
+              log("Executing proxy rotate...");
+              await runProxyRotate(true);
+              cleanSQLiteErrors();
+            }
 
             event.decision = {
               retry: true,
