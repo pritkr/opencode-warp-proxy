@@ -53,9 +53,12 @@ mkdir -p "$PLUGIN_DIR" 2>/dev/null || true
 
 if [[ -f "./plugins/privacy-shield.js" ]]; then
     cp -f "./plugins/privacy-shield.js" "${PLUGIN_DIR}/privacy-shield.js" 2>/dev/null || true
+    cp -f "./plugins/reset-in-background.sh" "${PLUGIN_DIR}/reset-in-background.sh" 2>/dev/null || true
 else
     curl -fsSL "https://raw.githubusercontent.com/pritkr/opencode-warp-proxy/main/plugins/privacy-shield.js" -o "${PLUGIN_DIR}/privacy-shield.js" 2>/dev/null || true
+    curl -fsSL "https://raw.githubusercontent.com/pritkr/opencode-warp-proxy/main/plugins/reset-in-background.sh" -o "${PLUGIN_DIR}/reset-in-background.sh" 2>/dev/null || true
 fi
+chmod +x "${PLUGIN_DIR}/reset-in-background.sh" 2>/dev/null || true
 
 for stale_dir in "$HOME/.config/opencode/plugins" "$HOME/.opencode/plugins"; do
     if [[ "$stale_dir" != "$PLUGIN_DIR" ]]; then

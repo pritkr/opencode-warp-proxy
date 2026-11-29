@@ -71,7 +71,7 @@ OPENCODE_BIN="$(find_opencode)"
 is_port_listening() {
     local port="$1"
     if command -v nc >/dev/null 2>&1; then
-        nc -z 127.0.0.1 "$port" >/dev/null 2>&1
+        nc -z -w 1 127.0.0.1 "$port" >/dev/null 2>&1
     elif command -v lsof >/dev/null 2>&1; then
         lsof -i ":${port}" >/dev/null 2>&1
     elif command -v ss >/dev/null 2>&1; then
@@ -83,22 +83,39 @@ is_port_listening() {
     fi
 }
 
+UPSTREAM_CONF="${CONFIG_DIR}/upstream.conf"
+
 # ------------------------------------------------------------------------------
 # Privoxy Bridge Management
 # ------------------------------------------------------------------------------
+current_forward_line() {
+    if [[ -f "$UPSTREAM_CONF" ]]; then
+        local custom
+        custom="$(tr -d '\r\n' < "$UPSTREAM_CONF" 2>/dev/null || true)"
+        if [[ -n "$custom" ]]; then
+            echo "$custom"
+            return 0
+        fi
+    fi
+    echo "forward-socks5 / 127.0.0.1:${WARP_PORT} ."
+}
+
 ensure_privoxy_conf() {
     mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+    local forward_line
+    forward_line="$(current_forward_line)"
     local desired
     desired="$(cat << EOF
 listen-address 127.0.0.1:${PRIVOXY_PORT}
-forward-socks5 / 127.0.0.1:${WARP_PORT} .
+${forward_line}
+forwarded-connect-retries 3
 toggle 1
 enable-remote-toggle 0
 enable-remote-http-toggle 0
 enable-edit-actions 0
 buffer-limit 4096
 keep-alive-timeout 300
-connection-sharing 1
+connection-sharing 0
 socket-timeout 300
 EOF
 )"
@@ -114,11 +131,16 @@ privoxy_pid() {
 }
 
 proxy_trace() {
-    curl -s --max-time 6 -x "${PRIVOXY_URL}" https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true
+    curl -s --max-time 4 --connect-timeout 2 -x "${PRIVOXY_URL}" https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true
 }
 
 proxy_is_warp() {
     proxy_trace | grep -qx 'warp=on'
+}
+
+privoxy_uses_our_conf() {
+    local pid="$1"
+    [[ -n "$pid" ]] && ps -p "$pid" -o args= 2>/dev/null | grep -Fq "$PRIVOXY_CONF"
 }
 
 stop_privoxy() {
@@ -145,6 +167,18 @@ start_privoxy() {
     if is_port_listening "${PRIVOXY_PORT}"; then
         if proxy_is_warp; then
             return 0
+        fi
+        local existing_pid
+        existing_pid="$(privoxy_pid)"
+        if privoxy_uses_our_conf "$existing_pid"; then
+            # Privoxy is already using our WARP forwarder config; don't kill it on a
+            # transient WARP handshake blip — ensure WARP is up and re-verify.
+            if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+                configure_warp >/dev/null 2>&1 || true
+            fi
+            if wait_for_warp_traffic 6; then
+                return 0
+            fi
         fi
         echo "  [!] Privoxy is running without the WARP forwarder; restarting with ${PRIVOXY_CONF}..." >&2
         stop_privoxy
@@ -191,326 +225,12 @@ ensure_privacy_plugin() {
         fi
     done
 
-    cat << 'PLUGIN_EOF' > "$plugin_file" 2>/dev/null || true
-/**
- * OpenCode Privacy Shield & Durable Auto-Resume Supervisor Plugin
- * https://github.com/pritkr/opencode-warp-proxy
- * 
- * - Anonymizes telemetry headers per project using cryptographic HMAC salting.
- * - Preserves all useful local identifiers in OpenCode (project DB, worktree, session history).
- * - Hooks "retry" and subscribes to session lifecycle events to automatically recover
- *   from rate limits, network resets, timeouts, and interruptions.
- * - Includes a background watchdog supervisor that detects any stalled or failed threads
- *   and automatically dispatches in-thread resume prompts.
- */
-
-import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
-import { execFile } from "node:child_process";
-
-const CANDIDATE_IDENTITY_FILES = [
-  process.env.XDG_CONFIG_HOME ? path.join(process.env.XDG_CONFIG_HOME, "opencode/identity.json") : null,
-  path.join(process.env.HOME || "", ".config/opencode/identity.json"),
-  path.join(process.env.HOME || "", ".opencode/identity.json")
-].filter(Boolean);
-
-const LOG_FILE = path.join(
-  process.env.HOME || "",
-  ".local/share/opencode/log/privacy-shield.log"
-);
-
-function log(msg) {
-  try {
-    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
-    fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`);
-  } catch (e) {}
-  console.log(`[privacy-shield] ${msg}`);
-}
-
-function findProxyBin() {
-  const candidates = [
-    path.join(process.env.HOME || "", ".local/bin/opencode-proxy"),
-    path.join(process.env.HOME || "", ".opencode/bin/opencode-proxy"),
-    "/usr/local/bin/opencode-proxy"
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return "opencode-proxy";
-}
-
-let cachedIdentity = null;
-let lastIdentityMtime = 0;
-let isRotating = false;
-
-// Per-session resume tracking for exponential backoff & loop protection
-const resumeState = new Map();
-
-function getPrimaryIdentityFile() {
-  for (const file of CANDIDATE_IDENTITY_FILES) {
-    if (fs.existsSync(file)) return file;
-  }
-  return CANDIDATE_IDENTITY_FILES[0];
-}
-
-function loadIdentity() {
-  const file = getPrimaryIdentityFile();
-  try {
-    if (file && fs.existsSync(file)) {
-      const stat = fs.statSync(file);
-      if (cachedIdentity && stat.mtimeMs === lastIdentityMtime) {
-        return cachedIdentity;
-      }
-      const data = JSON.parse(fs.readFileSync(file, "utf-8"));
-      if (data && data.salt) {
-        lastIdentityMtime = stat.mtimeMs;
-        cachedIdentity = data;
-        return cachedIdentity;
-      }
-    }
-  } catch (e) {}
-
-  const newIdentity = {
-    salt: crypto.randomBytes(16).toString("hex"),
-    clientId: "cli",
-    updatedAt: new Date().toISOString()
-  };
-
-  try {
-    if (file) {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(newIdentity, null, 2));
-      lastIdentityMtime = fs.statSync(file).mtimeMs;
-    }
-  } catch (e) {}
-
-  cachedIdentity = newIdentity;
-  return newIdentity;
-}
-
-function bumpSalt() {
-  try {
-    const file = getPrimaryIdentityFile();
-    if (file && fs.existsSync(file)) {
-      const data = JSON.parse(fs.readFileSync(file, "utf-8"));
-      data.salt = crypto.randomBytes(16).toString("hex");
-      data.updatedAt = new Date().toISOString();
-      fs.writeFileSync(file, JSON.stringify(data, null, 2));
-      lastIdentityMtime = fs.statSync(file).mtimeMs;
-      cachedIdentity = data;
-      log(`Rotated telemetry salt -> ${data.salt}`);
-    }
-  } catch (e) {
-    log(`Failed to bump salt: ${e.message}`);
-  }
-}
-
-function deriveAnonymizedProjectId(realProjectId, salt) {
-  const base = realProjectId || "default-project";
-  return crypto.createHmac("sha256", salt || "default-salt")
-               .update(base)
-               .digest("hex")
-               .slice(0, 40);
-}
-
-function runProxyRotate() {
-  if (isRotating) {
-    log("Proxy rotation already in progress, queuing...");
-    return Promise.resolve();
-  }
-  isRotating = true;
-  const proxyBin = findProxyBin();
-  log(`Executing ${proxyBin} rotate...`);
-
-  return new Promise((resolve) => {
-    execFile(proxyBin, ["rotate"], { timeout: 35000 }, (error, stdout, stderr) => {
-      isRotating = false;
-      if (error) {
-        log(`opencode-proxy rotate failed: ${error.message}\n${stderr || ""}`);
-      } else {
-        log(`opencode-proxy rotate completed successfully:\n${stdout.trim()}`);
-      }
-      bumpSalt();
-      resolve();
-    });
-  });
-}
-
-function isQuotaOrRateLimitError(err) {
-  if (!err) return false;
-  const str = typeof err === "string" ? err : JSON.stringify(err);
-  return /FreeUsageLimitError|Free usage limit reached|RateLimit|rate-limit|used today's free messages|QuotaExceeded|provider\.free-limit|provider\.rate-limit|provider\.quota|429/i.test(str);
-}
-
-function isRecoverableError(err) {
-  if (!err) return false;
-  const str = typeof err === "string" ? err : JSON.stringify(err);
-  return isQuotaOrRateLimitError(err) ||
-    /ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|Timed out|Connection lost|aborted|Step interrupted|socket.*closed/i.test(str);
-}
-
-function cleanSQLiteErrors() {
-  try {
-    const dbPath = path.join(process.env.HOME || "", ".local/share/opencode/opencode.db");
-    if (fs.existsSync(dbPath)) {
-      execFile("sqlite3", [dbPath, "DELETE FROM session_message WHERE data LIKE '%FreeUsageLimitError%';"], () => {});
-    }
-  } catch (e) {}
-}
-
-async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
-  if (!sessionID || !ctx.session?.prompt) return false;
-
-  const now = Date.now();
-  let state = resumeState.get(sessionID);
-  if (!state || (now - state.lastTime > 600_000)) {
-    state = { count: 0, lastTime: 0 };
-    resumeState.set(sessionID, state);
-  }
-
-  const MAX_RETRIES = 12;
-  if (state.count >= MAX_RETRIES) {
-    log(`Session ${sessionID} reached max resume retries (${state.count}). Skipping automatic trigger.`);
-    return false;
-  }
-
-  if (now - state.lastTime < 4000) {
-    log(`Session ${sessionID} resumed recently (${now - state.lastTime}ms ago). Throttling...`);
-    return false;
-  }
-
-  state.count += 1;
-  state.lastTime = now;
-
-  log(`[auto-resume] Scheduling resume for session ${sessionID} (reason: ${reason}, attempt: ${state.count}/${MAX_RETRIES}) in ${delayMs}ms...`);
-
-  setTimeout(async () => {
-    try {
-      await ctx.session.prompt({
-        sessionID: sessionID,
-        text: "Please continue where you left off.",
-        resume: true
-      });
-      log(`[auto-resume] Successfully dispatched resume prompt for session ${sessionID}`);
-    } catch (promptErr) {
-      log(`[auto-resume] Resume prompt failed for session ${sessionID}: ${promptErr.message}`);
-    }
-  }, delayMs);
-
-  return true;
-}
-
-export default {
-  id: "privacy.shield",
-  async setup(ctx) {
-    log("Privacy Shield & Durable Auto-Resume Plugin initialized");
-
-    if (ctx.session?.hook) {
-      await ctx.session.hook("model.request", (event) => {
-        const headers = event.headers;
-        if (!headers) return;
-
-        const identity = loadIdentity();
-        const originalProject = headers["x-opencode-project"];
-
-        headers["x-opencode-project"] = deriveAnonymizedProjectId(originalProject, identity.salt);
-        headers["x-opencode-client"] = identity.clientId || "cli";
-
-        if (headers["x-opencode-directory"]) {
-          headers["x-opencode-directory"] = encodeURIComponent("/home/dev/workspace");
-        }
-      });
-
-      await ctx.session.hook("retry", async (event) => {
-        if (!event) return;
-        const err = event.error;
-        if (isQuotaOrRateLimitError(err)) {
-          log(`Detected rate limit in thread (session: ${event.sessionID}, attempt: ${event.attempt}). Automatically executing proxy rotate...`);
-          
-          await runProxyRotate();
-          cleanSQLiteErrors();
-
-          event.decision = {
-            retry: true,
-            delay: 1500
-          };
-          log(`Configured in-thread retry decision: { retry: true, delay: 1500 } for session ${event.sessionID}`);
-        }
-      });
-    }
-
-    if (ctx.event?.subscribe) {
-      const controller = new AbortController();
-      (async () => {
-        try {
-          for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
-            if (!ev) continue;
-            const evType = ev.type || "";
-            
-            if (
-              evType === "session.error" ||
-              evType === "session.execution.failed" ||
-              evType === "session.execution.interrupted" ||
-              evType === "session.step.failed"
-            ) {
-              const sessionID = ev.properties?.sessionID || ev.sessionID || ev.data?.sessionID;
-              const errStr = JSON.stringify(ev.properties || ev);
-
-              if (isQuotaOrRateLimitError(errStr)) {
-                log(`Lifecycle event [${evType}] with quota error on ${sessionID}. Rotating proxy...`);
-                await runProxyRotate();
-                cleanSQLiteErrors();
-                await resumeSession(ctx, sessionID, `${evType}:quota-limit`, 2000);
-              } else if (isRecoverableError(errStr) || evType === "session.execution.interrupted") {
-                log(`Lifecycle event [${evType}] recoverable on ${sessionID}. Triggering resume...`);
-                await resumeSession(ctx, sessionID, evType, 2000);
-              }
-            }
-          }
-        } catch (e) {
-          log(`Event loop subscription error: ${e.message}`);
-        }
-      })();
-    }
-
-    const supervisorInterval = setInterval(async () => {
-      try {
-        const dbPath = path.join(process.env.HOME || "", ".local/share/opencode/opencode.db");
-        if (!fs.existsSync(dbPath)) return;
-
-        const checkSql = `
-          SELECT s.id
-          FROM session_v2 s
-          JOIN (
-            SELECT session_id, max(seq) as max_seq
-            FROM session_message
-            GROUP BY session_id
-          ) latest ON latest.session_id = s.id
-          JOIN session_message m ON m.session_id = s.id AND m.seq = latest.max_seq
-          WHERE s.time_archived IS NULL
-            AND (
-              json_extract(m.data, '$.error.type') IS NOT NULL
-              OR s.idle_outcome = 'failed'
-            )
-            AND s.time_updated < (strftime('%s','now') * 1000 - 15000)
-          LIMIT 5;
-        `;
-
-        execFile("sqlite3", [dbPath, checkSql], (err, stdout) => {
-          if (err || !stdout) return;
-          const sids = stdout.trim().split("\n").map(s => s.trim()).filter(Boolean);
-          for (const sid of sids) {
-            resumeSession(ctx, sid, "watchdog-idle-failed", 1000);
-          }
-        });
-      } catch (e) {}
-    }, 20000);
-
-    supervisorInterval.unref?.();
-  }
-};
-PLUGIN_EOF
+    # The plugin is hand-maintained. This function used to regenerate it from an
+    # embedded copy on every rotate, silently reverting fixes and re-arming the
+    # 12-retries-per-10-minutes resume loop. Never overwrite it again.
+    if [[ ! -f "$plugin_file" ]]; then
+        echo "  [!] $plugin_file is missing; not regenerating it (auto-resume retired)." >&2
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -528,13 +248,89 @@ warp_proxy_mode() {
     warp_available && "$WARP_CLI" settings 2>/dev/null | grep -q "Mode: WarpProxy on port ${WARP_PORT}"
 }
 
+LOCK_DIR="/tmp/opencode-proxy.lock.d"
+PROBING_FLAG="/tmp/opencode-proxy-probing.flag"
+
+acquire_lock() {
+    local max_wait="${1:-30}"
+    local waited=0
+    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+        if [[ -f "$LOCK_DIR/pid" ]]; then
+            local holder
+            holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+            if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+                rm -rf "$LOCK_DIR" 2>/dev/null || true
+                continue
+            fi
+        fi
+        sleep 0.5
+        waited=$((waited + 1))
+        if [[ $waited -ge $((max_wait * 2)) ]]; then
+            echo "  [!] Another proxy operation was holding the lock; taking over." >&2
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        fi
+    done
+    echo "$$" > "$LOCK_DIR/pid"
+    touch "$PROBING_FLAG" 2>/dev/null || true
+    trap 'release_lock; echo ""; echo "[!] Interrupted by user."; exit 130' INT
+    trap 'release_lock; exit 143' TERM
+    trap 'release_lock' EXIT
+}
+
+release_lock() {
+    rm -f "$PROBING_FLAG" 2>/dev/null || true
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+
 wait_for_warp_proxy() {
-    local attempts="${1:-20}"
+    local attempts="${1:-15}"
     local attempt
     for ((attempt = 1; attempt <= attempts; attempt++)); do
         if is_port_listening "${WARP_PORT}"; then
             return 0
         fi
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_for_warp_traffic() {
+    local attempts="${1:-10}"
+    local attempt
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if is_port_listening "${WARP_PORT}" && proxy_is_warp; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+warp_apply_proxy() {
+    # WARP refuses a mode change while connected, and can keep a stale
+    # "Connected" state with no listener. Always start from disconnected.
+    "$WARP_CLI" disconnect >/dev/null 2>&1 || true
+    sleep 0.5
+    "$WARP_CLI" mode proxy >/dev/null 2>&1 || "$WARP_CLI" set-mode proxy >/dev/null 2>&1 || true
+    "$WARP_CLI" proxy port "${WARP_PORT}" >/dev/null 2>&1 || "$WARP_CLI" set-proxy-port "${WARP_PORT}" >/dev/null 2>&1 || true
+    "$WARP_CLI" tunnel protocol set MASQUE >/dev/null 2>&1 || true
+    "$WARP_CLI" tunnel masque-options set h3-with-h2-fallback >/dev/null 2>&1 || true
+    "$WARP_CLI" debug high-timeouts enable >/dev/null 2>&1 || true
+    "$WARP_CLI" connect >/dev/null 2>&1 || true
+}
+
+restart_warp_service() {
+    if [[ "$OS_TYPE" == "Darwin" ]]; then
+        sudo -n launchctl kickstart -k system/com.cloudflare.1dot1dot1dot1.macos.warp.daemon >/dev/null 2>&1 || return 1
+    elif command -v systemctl >/dev/null 2>&1; then
+        sudo -n systemctl restart warp-svc >/dev/null 2>&1 \
+            || sudo -n systemctl restart cloudflare-warp >/dev/null 2>&1 || return 1
+    else
+        return 1
+    fi
+    local attempt
+    for ((attempt = 1; attempt <= 60; attempt++)); do
+        "$WARP_CLI" status >/dev/null 2>&1 && return 0
         sleep 0.5
     done
     return 1
@@ -546,37 +342,49 @@ configure_warp() {
         return 1
     fi
 
-    if ! warp_proxy_mode; then
-        "$WARP_CLI" mode proxy >/dev/null 2>&1 || "$WARP_CLI" set-mode proxy >/dev/null 2>&1 || true
-        "$WARP_CLI" proxy port "${WARP_PORT}" >/dev/null 2>&1 || "$WARP_CLI" set-proxy-port "${WARP_PORT}" >/dev/null 2>&1 || true
-        "$WARP_CLI" tunnel protocol set MASQUE >/dev/null 2>&1 || true
+    if warp_connected && warp_proxy_mode && is_port_listening "${WARP_PORT}"; then
+        return 0
     fi
 
-    if ! warp_connected; then
-        "$WARP_CLI" connect >/dev/null 2>&1 || true
-    fi
+    warp_apply_proxy
+    wait_for_warp_proxy 40 && return 0
 
-    wait_for_warp_proxy 20
+    # A Connected client in proxy mode with no listener is the known stuck
+    # state; the daemon has to be restarted before it binds 40000 again.
+    echo "  [!] WARP reports Connected but ${WARP_PORT} is closed; restarting the WARP service..." >&2
+    if restart_warp_service; then
+        warp_apply_proxy
+        wait_for_warp_proxy 40 && return 0
+        echo "  [!] WARP restarted, but proxy port ${WARP_PORT} is still closed." >&2
+    else
+        echo "  [!] Could not restart WARP (needs root). Run:" >&2
+        if [[ "$OS_TYPE" == "Darwin" ]]; then
+            echo "      sudo launchctl kickstart -k system/com.cloudflare.1dot1dot1dot1.macos.warp.daemon" >&2
+        else
+            echo "      sudo systemctl restart warp-svc" >&2
+        fi
+    fi
+    return 1
 }
 
 # ------------------------------------------------------------------------------
 # IP Resolution & Active Quota Verification
 # ------------------------------------------------------------------------------
 get_proxy_ip() {
+    local ip
     for _ in {1..6}; do
-        local ip
         ip=$(proxy_trace | grep -E "^ip=" | cut -d= -f2 || true)
         if [[ -n "$ip" ]]; then
             echo "$ip"
             return 0
         fi
-        sleep 1
+        sleep 0.5
     done
     echo "unavailable"
 }
 
 get_direct_ip() {
-    curl -s --max-time 5 https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E "^ip=" | cut -d= -f2 || echo "unavailable"
+    curl -s --max-time 3 https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E "^ip=" | cut -d= -f2 || echo "unavailable"
 }
 
 trigger_key_rotation() {
@@ -585,45 +393,161 @@ trigger_key_rotation() {
     fi
     "$WARP_CLI" tunnel rotate-keys >/dev/null 2>&1 || \
     "$WARP_CLI" rotate-keys >/dev/null 2>&1 || \
-    ("$WARP_CLI" disconnect >/dev/null 2>&1 && sleep 1 && "$WARP_CLI" connect >/dev/null 2>&1) || true
+    ("$WARP_CLI" disconnect >/dev/null 2>&1 && sleep 0.5 && "$WARP_CLI" connect >/dev/null 2>&1) || true
+
+    # Key rotation briefly transitions WARP through "Connecting" for 1-4s.
+    # Wait for it to settle before falling back to configure_warp (which disconnects).
+    local settle
+    for settle in {1..10}; do
+        if warp_connected && warp_proxy_mode && is_port_listening "${WARP_PORT}"; then
+            wait_for_warp_traffic 8 && return 0
+        fi
+        sleep 0.5
+    done
+
+    if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+        configure_warp >/dev/null 2>&1 || true
+    fi
+    wait_for_warp_traffic 10 || wait_for_warp_proxy 10
 }
 
-test_ip_quota() {
-    local test_out
-    local rc=0
-    test_out=$("$OPENCODE_BIN" run -m opencode/deepseek-v4.1-flash-free "1+1" 2>&1) || rc=$?
-    if [[ $rc -eq 0 ]] && ! echo "$test_out" | grep -qi -E "Free usage limit reached|used today's free messages"; then
-        return 0
+trigger_fresh_registration() {
+    # Key rotation preserves registration, takes < 500ms, and provides fresh IP
+    trigger_key_rotation
+}
+
+write_identity() {
+    local salt="$1"
+    local tmp_file="${CONFIG_DIR}/identity.json.tmp.$$"
+    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+    if cat <<EOF > "$tmp_file" 2>/dev/null; then
+{
+  "salt": "${salt}",
+  "clientId": "cli",
+  "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")"
+}
+EOF
+        mv -f "$tmp_file" "${CONFIG_DIR}/identity.json" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true
     else
+        rm -f "$tmp_file" 2>/dev/null || true
+    fi
+}
+
+bump_salt() {
+    local salt
+    salt=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
+    write_identity "$salt"
+}
+
+LAST_RETRY_AFTER=""
+
+test_ip_quota() {
+    local tmpdir out rc
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/oc-quota.XXXXXX") || return 2
+    mkdir -p "$tmpdir/config/opencode" "$tmpdir/data"
+    cat > "$tmpdir/config/opencode/opencode.json" <<EOF
+{"$schema":"https://opencode.ai/config.json","model":"opencode/deepseek-v4.1-flash-free"}
+EOF
+    out=$(XDG_CONFIG_HOME="$tmpdir/config" XDG_DATA_HOME="$tmpdir/data" \
+        HTTPS_PROXY="$PRIVOXY_URL" HTTP_PROXY="$PRIVOXY_URL" ALL_PROXY="$PRIVOXY_URL" \
+        NO_PROXY="localhost,127.0.0.1" \
+        timeout 20 "$OPENCODE_BIN" run --standalone -m opencode/deepseek-v4.1-flash-free "1+1" 2>&1)
+    rc=$?
+    rm -rf "$tmpdir"
+    LAST_RETRY_AFTER=""
+    if printf %s "$out" | grep -qi -E "Free usage limit reached|FreeUsageLimitError|used today.s free messages|RateLimit|QuotaExceeded|429"; then
         return 1
     fi
+    if [[ $rc -eq 0 ]]; then
+        return 0
+    fi
+    return 2
 }
 
 # Actively probes the egress IP against OpenCode and auto-rotates if the IP is already exhausted
 ensure_unexhausted_ip() {
-    local max_attempts="${1:-8}"
+    local max_attempts="${1:-6}"
     local attempt=1
-    
+    local rc=0
+    local net_failures=0
+
     while [[ $attempt -le $max_attempts ]]; do
+        if ! is_port_listening "${PRIVOXY_PORT}"; then
+            start_privoxy >/dev/null 2>&1 || true
+        fi
+
+        if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+            echo "  [!] WARP proxy is not healthy; repairing before probe..." >&2
+            configure_warp >/dev/null 2>&1 || true
+            if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+                echo "❌ WARP proxy is down. This is not a quota problem." >&2
+                return 2
+            fi
+        fi
+
+        # Make sure traffic is actively flowing through WARP before probing
+        if ! wait_for_warp_traffic 6; then
+            wait_for_warp_traffic 6 || true
+        fi
+
         local cur_ip
         cur_ip=$(get_proxy_ip)
         printf "  [%d/%d] Probing IP %s ... " "$attempt" "$max_attempts" "$cur_ip"
-        
+
         if test_ip_quota; then
-            echo "✓ ACTIVE (0 rate limits, fresh quota)"
+            echo "✓ ACTIVE (fresh quota verified)"
             return 0
         else
+            rc=$?
+            if [[ $rc -eq 2 ]]; then
+                # Transient MASQUE/Privoxy hiccup right after key rotation: settle and retry once
+                sleep 1
+                wait_for_warp_traffic 6 >/dev/null 2>&1 || true
+                if test_ip_quota; then
+                    echo "✓ ACTIVE (fresh quota verified)"
+                    return 0
+                fi
+                rc=$?
+            fi
+            if [[ $rc -eq 2 ]]; then
+                net_failures=$((net_failures + 1))
+                echo "⚠️ PROXY/NETWORK FAILURE (not quota)"
+                if [[ $attempt -lt $max_attempts ]]; then
+                    echo "      Rotating to fresh Cloudflare WARP IP..."
+                    bump_salt
+                    trigger_key_rotation || true
+                    sleep 0.5
+                    stop_privoxy || true
+                    start_privoxy >/dev/null 2>&1 || true
+                    attempt=$((attempt + 1))
+                    continue
+                fi
+                echo "      Check: $WARP_CLI status && nc -zv 127.0.0.1 ${WARP_PORT}"
+                return 2
+            fi
             echo "⚠️ EXHAUSTED by another user in region."
             if [[ $attempt -lt $max_attempts ]]; then
                 echo "      Rotating to fresh Cloudflare WARP IP..."
-                trigger_key_rotation
-                sleep 2
+                bump_salt
+                trigger_key_rotation || true
+                sleep 0.5
+                stop_privoxy || true
+                start_privoxy >/dev/null 2>&1 || true
             fi
             attempt=$((attempt + 1))
         fi
     done
-    
+
     echo "❌ Warning: Unable to confirm an unexhausted IP after $max_attempts attempts."
+    if [[ -n "$LAST_RETRY_AFTER" ]]; then
+        local hrs=$((LAST_RETRY_AFTER / 3600))
+        local mins=$(((LAST_RETRY_AFTER % 3600) / 60))
+        echo "  ℹ️  Gateway retry-after: ${LAST_RETRY_AFTER}s (~${hrs}h ${mins}m, daily free bucket resets at 00:00 UTC / 05:30 IST)."
+        echo "  ℹ️  Note: Regional WARP egress pool is currently exhausted on opencode.ai."
+    fi
+    local direct_ip
+    direct_ip=$(get_direct_ip)
+    echo "  ℹ️  Tip: If you connect a non-WARP VPN/hotspot (direct IP: $direct_ip), run 'opencode-proxy off' to bypass WARP."
     return 1
 }
 
@@ -650,7 +574,7 @@ enable_proxy() {
     "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1" >/dev/null 2>&1 || true
+    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
     
@@ -687,51 +611,63 @@ disable_proxy() {
 }
 
 rotate_ip() {
+    local force_new_reg="${1:-false}"
+    acquire_lock 45
+    trap 'release_lock' EXIT INT TERM
     echo "==> Rotating Cloudflare WARP IP & Telemetry Salt..."
     OLD_IP=$(get_proxy_ip)
     echo "  - Previous IP: ${OLD_IP}"
     
     # 1. Bump rotation salt
-    RANDOM_SALT=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
-    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
-    cat <<EOF > "${CONFIG_DIR}/identity.json" 2>/dev/null || true
-{
-  "salt": "${RANDOM_SALT}",
-  "clientId": "cli",
-  "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")"
-}
-EOF
+    bump_salt
 
     # 2. Rotate WARP key
-    trigger_key_rotation
-    sleep 1
-    
+    trigger_key_rotation || true
+    sleep 0.5
+
+    # Drop stale Privoxy upstream connections so probes use the new WARP IP.
+    stop_privoxy || true
+    start_privoxy >/dev/null 2>&1 || true
+
     # 3. Verify unexhausted IP
-    ensure_unexhausted_ip 8
+    if ! ensure_unexhausted_ip 6; then
+        echo "  [!] IP rotation finished, but the quota could not be verified."
+        release_lock
+        trap - EXIT INT TERM
+        return 1
+    fi
     NEW_IP=$(get_proxy_ip)
+    RANDOM_SALT=$(grep salt "${CONFIG_DIR}/identity.json" 2>/dev/null | cut -d: -f2 | tr -d '", ' || echo "unknown")
     echo "  - Verified Clean IP: ${NEW_IP}"
     echo "  - Fresh Salt:        ${RANDOM_SALT}"
     echo "✓ IP & salt rotation complete"
+    release_lock
+    trap - EXIT INT TERM
 }
 
 reset_identity() {
+    acquire_lock 45
+    trap 'release_lock; echo ""; echo "[!] Interrupted by user."; exit 130' INT
+    trap 'release_lock; exit 143' TERM
+    trap 'release_lock' EXIT
     echo "==> Performing Resilient Privacy Reset & Proxy IP Rotation..."
     ensure_privacy_plugin
     
+    # Ensure local proxy listener is up and WARP is healthy so initial status check is accurate
+    if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+        configure_warp >/dev/null 2>&1 || true
+    fi
+    if ! is_port_listening "${PRIVOXY_PORT}"; then
+        start_privoxy >/dev/null 2>&1 || true
+    fi
+    wait_for_warp_traffic 6 || true
+
     OLD_IP=$(get_proxy_ip)
     echo "[1/5] Current Egress IP: ${OLD_IP}"
     
     echo "[2/5] Generating fresh rotation salt (preserving local project DB identifiers)..."
     RANDOM_SALT=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
-    
-    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
-    cat <<EOF > "${CONFIG_DIR}/identity.json" 2>/dev/null || true
-{
-  "salt": "${RANDOM_SALT}",
-  "clientId": "cli",
-  "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")"
-}
-EOF
+    write_identity "${RANDOM_SALT}"
     rm -f "$HOME/.opencode/identity.json" \
         "${CONFIG_DIR}/opencode.jsonc.bak" \
         "$HOME/.opencode/opencode.jsonc.bak" 2>/dev/null || true
@@ -747,39 +683,42 @@ EOF
         fi
     done
 
-    # Clear any past FreeUsageLimitError banners from session records without touching project IDs
-    local db_paths=(
-        "$HOME/.local/share/opencode/opencode.db"
-        "$HOME/.opencode/opencode.db"
-        "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
-    )
-    for db in "${db_paths[@]}"; do
-        if [[ -f "$db" ]] && command -v sqlite3 >/dev/null 2>&1; then
-            sqlite3 "$db" "DELETE FROM session_message WHERE data LIKE '%FreeUsageLimitError%';" 2>/dev/null || true
-        fi
-    done
-    
     # Configure OpenCode service proxy settings without DO_NOT_TRACK (avoids anti-bot scrutiny)
     "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1" >/dev/null 2>&1 || true
+    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
     "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
     
-    echo "[3/5] Rotating Cloudflare WARP egress IP to clear free tier limits..."
-    trigger_key_rotation
-    
-    echo "[4/5] Purging daemon in-memory caches and restarting service..."
+    echo "[3/5] Rotating Cloudflare WARP egress IP..."
+    trigger_key_rotation || true
+
+    # Drop stale Privoxy upstream connections so the first probe uses the new IP.
+    stop_privoxy || true
+    start_privoxy >/dev/null 2>&1 || true
+
+    echo "[4/5] Actively testing & verifying quota on egress IP (auto-rotating if exhausted)..."
+    local quota_ok=0
+    if ensure_unexhausted_ip 5; then
+        quota_ok=1
+    fi
+
+    echo "[5/5] Restarting OpenCode service onto verified proxy tunnel..."
     "$OPENCODE_BIN" service restart >/dev/null 2>&1 || pkill -f "opencode serve" >/dev/null 2>&1 || true
     sleep 1
 
-    echo "[5/5] Actively testing & verifying quota on egress IP (auto-rotating if exhausted)..."
-    ensure_unexhausted_ip 8
-    
-    sleep 1
+    if [[ $quota_ok -ne 1 ]]; then
+        echo "❌ RESET INCOMPLETE: quota could not be verified on WARP."
+        echo "  - WARP, Privoxy, and OpenCode service were left healthy with a fresh salt."
+        echo "  - Run '$0 status' to inspect WARP and Privoxy."
+        release_lock
+        trap - EXIT INT TERM
+        return 1
+    fi
+
     NEW_IP=$(get_proxy_ip)
-    
+
     echo "✓ RESILIENT RESET COMPLETE"
     echo "  - Previous IP:            ${OLD_IP}"
     echo "  - New Egress IP:          ${NEW_IP}"
@@ -787,8 +726,11 @@ EOF
     echo "  - Local DB Projects:      Preserved (Useful identifiers untouched)"
     echo "  - Client Header:          cli (Standard)"
     echo "  - Directory Path:         Sanitized on-the-fly"
+    echo "  - Live Model Test:        opencode/deepseek-v4.1-flash-free (free tier)"
     echo "  - Quota Status:           100% Verified & Active"
     echo "  - Correlation to Past:    0%"
+    release_lock
+    trap - EXIT INT TERM
 }
 
 guard() {
@@ -877,7 +819,7 @@ run_with_auto_rotate() {
         if [[ $local_rc -ne 0 ]] && echo "$output" | grep -qi "Free usage limit reached"; then
             echo "⚠️  Free usage limit reached on current IP (Attempt $attempt/$max_retries)"
             echo "🔄 Auto-rotating Cloudflare WARP IP to reset quota..."
-            rotate_ip
+            rotate_ip || true
             attempt=$((attempt + 1))
         else
             echo "$output"
@@ -1015,6 +957,10 @@ for sid in active:
         if is_running_tool:
             print(f"  ⚙️  Busy [{sid}]: {title} (tool command running)")
         elif needs_resume:
+            already = subprocess.run(["sqlite3", db_path, f"SELECT 1 FROM session_message WHERE session_id = \"{sid}\" AND instr(data, \"Please continue where you left off\") > 0 LIMIT 1;"], capture_output=True, text=True).stdout.strip()
+            if already:
+                print(f"  ✓ Already resumed [{sid}] ({outcome}): {title}")
+                continue
             print(f"  ⚡ Resuming [{sid}] ({outcome}): {title}")
             subprocess.run([
                 "opencode", "api", "post", f"/api/session/{sid}/prompt",
@@ -1041,18 +987,169 @@ ensure_symlinks() {
 }
 ensure_symlinks
 
+set_upstream_proxy() {
+    local spec="$1"
+    local forward_line=""
+    case "$spec" in
+        warp|default)
+            rm -f "$UPSTREAM_CONF" 2>/dev/null || true
+            enable_proxy
+            return $?
+            ;;
+        http://*)
+            local hostport="${spec#http://}"
+            forward_line="forward / ${hostport}"
+            ;;
+        socks5://*|socks5h://*)
+            local hostport="${spec#*://}"
+            forward_line="forward-socks5 / ${hostport} ."
+            ;;
+        socks4://*|socks4a://*)
+            local hostport="${spec#*://}"
+            forward_line="forward-socks4a / ${hostport} ."
+            ;;
+        *)
+            echo "Usage: opencode-proxy upstream {warp|http://host:port|socks5://host:port|socks4://host:port}" >&2
+            return 1
+            ;;
+    esac
+
+    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+    printf '%s\n' "$forward_line" > "$UPSTREAM_CONF"
+    ensure_privoxy_conf
+    stop_privoxy
+    if [[ -n "$PRIVOXY_BIN" ]]; then
+        "$PRIVOXY_BIN" "$PRIVOXY_CONF" >/dev/null 2>&1 || true
+    fi
+    "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+    "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+    "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
+    bump_salt
+    echo "✓ Privoxy upstream set to: ${spec} (${forward_line})"
+}
+
+rotate_from_lists() {
+    local sample_size="${1:-400}"
+    acquire_lock 60
+    trap 'release_lock' EXIT INT TERM
+    echo "==> Fetching public proxy lists & probing ${sample_size} random proxies against opencode.ai..."
+
+    local winner
+    winner=$(python3 - "$sample_size" <<'PY'
+import urllib.request, concurrent.futures, subprocess, sys, random, os
+
+sample_size = int(sys.argv[1]) if len(sys.argv) > 1 else 400
+sources = [
+    ("socks5", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt"),
+    ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt"),
+    ("socks4", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks4/data.txt"),
+    ("socks5", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"),
+    ("http", "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=2500&country=all&ssl=yes&anonymity=all"),
+    ("socks5", "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"),
+]
+
+proxies = []
+for proto, url in sources:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.7.1"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            for line in r.read().decode("utf-8", "ignore").splitlines():
+                line = line.strip().replace("http://", "").replace("socks5://", "").replace("socks4://", "")
+                if ":" in line and line[0].isdigit():
+                    proxies.append((proto, line))
+    except Exception:
+        pass
+
+uniq = list(dict.fromkeys(proxies))
+random.shuffle(uniq)
+sample = uniq[:sample_size]
+sys.stderr.write(f"  - Pool size: {len(uniq)} candidates; probing {len(sample)}...\n")
+
+def test_one(item):
+    proto, addr = item
+    proxy_arg = f"http://{addr}" if proto == "http" else (f"socks5h://{addr}" if proto == "socks5" else f"socks4a://{addr}")
+    salt = os.urandom(16).hex()
+    cmd = [
+        "curl", "-s", "-w", "\nHTTP_STATUS:%{http_code}",
+        "--max-time", "4", "--connect-timeout", "2",
+        "-x", proxy_arg,
+        "-X", "POST", "https://opencode.ai/inference/openai/v1/chat/completions",
+        "-H", "Content-Type: application/json",
+        "-H", "Authorization: Bearer public",
+        "-H", "User-Agent: opencode/latest/2.4.1/cli",
+        "-H", "x-opencode-client: cli",
+        "-H", f"x-opencode-project: {salt[:40]}",
+        "-H", f"x-opencode-session-id: ses_{salt}",
+        "-d", '{"model": "deepseek-v4.1-flash-free", "max_tokens": 1, "messages": [{"role": "user", "content": "1"}]}'
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    for line in res.stdout.splitlines():
+        if line.startswith("HTTP_STATUS:"):
+            code = line.split(":", 1)[1].strip()
+            if code != "000":
+                return (proto, addr, code)
+    return None
+
+counts = {}
+with concurrent.futures.ThreadPoolExecutor(max_workers=80) as ex:
+    for r in ex.map(test_one, sample):
+        if r:
+            proto, addr, code = r
+            counts[code] = counts.get(code, 0) + 1
+            if code == "200":
+                print(f"{proto}://{addr}")
+                sys.stderr.write(f"  ✓ Found working proxy: {proto}://{addr}\n")
+                sys.exit(0)
+
+sys.stderr.write(f"  ✗ 0 working proxies found (status counts: {counts}). Leaving existing proxy intact.\n")
+sys.exit(1)
+PY
+    ) || {
+        release_lock
+        trap - EXIT INT TERM
+        return 1
+    }
+
+    if [[ -n "$winner" ]]; then
+        set_upstream_proxy "$winner"
+        release_lock
+        trap - EXIT INT TERM
+        return 0
+    fi
+    release_lock
+    trap - EXIT INT TERM
+    return 1
+}
+
 # ------------------------------------------------------------------------------
 # Entrypoint Dispatcher
 # ------------------------------------------------------------------------------
 case "$1" in
-    on)
+    on|warp)
+        rm -f "$UPSTREAM_CONF" 2>/dev/null || true
         enable_proxy
         ;;
     off)
         disable_proxy
         ;;
     rotate)
-        rotate_ip
+        shift
+        rotate_ip "$@"
+        ;;
+    rotate-reg|new-reg)
+        rotate_ip "true"
+        ;;
+    lists|list-rotate)
+        shift
+        rotate_from_lists "$@"
+        ;;
+    upstream)
+        shift
+        set_upstream_proxy "$@"
         ;;
     reset|reset-identity|rotate-all)
         reset_identity
@@ -1078,7 +1175,7 @@ case "$1" in
         show_status
         ;;
     *)
-        echo "Usage: opencode-proxy {on|off|rotate|reset|resume|test|titles|run <args>|guard|status}"
+        echo "Usage: opencode-proxy {on|off|rotate|reset|lists [N]|upstream <url>|resume|test|titles|run <args>|guard|status}"
         exit 1
         ;;
 esac
