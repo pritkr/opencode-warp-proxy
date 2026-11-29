@@ -68,6 +68,138 @@ find_opencode() {
 }
 OPENCODE_BIN="$(find_opencode)"
 
+SERVICE_CONFIG="${CONFIG_DIR}/service.json"
+
+# Free-tier quota is enforced per model as well as per egress IP. Probing one
+# hardcoded model made every rotated IP look exhausted when that model's bucket
+# was empty, even though other free models still worked on the same IP.
+configured_model() {
+    local f model
+    for f in \
+        "${CONFIG_DIR}/opencode.json" \
+        "${CONFIG_DIR}/opencode.jsonc" \
+        "${HOME}/.opencode/opencode.json" \
+        "${HOME}/.opencode/opencode.jsonc"; do
+        [[ -f "$f" ]] || continue
+        model=$(python3 - "$f" 2>/dev/null <<'PY'
+import re, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except Exception:
+    sys.exit(0)
+m = re.search(r'"model"\s*:\s*"(opencode/[^"]+)"', text)
+if m:
+    print(m.group(1))
+PY
+) || true
+        if [[ -n "$model" ]]; then
+            echo "$model"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PROBE_MODELS=()
+add_probe_model() {
+    local m
+    for m in "${PROBE_MODELS[@]}"; do
+        if [[ "$m" == "$1" ]]; then
+            return 0
+        fi
+    done
+    PROBE_MODELS+=("$1")
+}
+
+if [[ -n "${OPENCODE_PROBE_MODEL:-}" ]]; then
+    add_probe_model "$OPENCODE_PROBE_MODEL"
+else
+    CONFIGURED_MODEL="$(configured_model || true)"
+    if [[ -n "$CONFIGURED_MODEL" ]]; then
+        add_probe_model "$CONFIGURED_MODEL"
+    fi
+    add_probe_model "opencode/deepseek-v4.1-flash-free"
+    add_probe_model "opencode/flint-40b-free"
+    add_probe_model "opencode/beam-free"
+    add_probe_model "opencode/hy4-flash-free"
+    add_probe_model "opencode/nemotron-3.5-lightning-free"
+fi
+
+LAST_PROBE_MODEL=""
+
+# `opencode service set env` / `unset env` stop and restart the running service.
+# Every restart makes OpenCode inject a "server restarted, continue" prompt into
+# each live thread, so a reset that touches six env values used to cause six
+# restarts and six continuations. Write the persisted config directly instead and
+# let the single restart at the end of the operation apply it.
+service_env_differs() {
+    [[ -f "$SERVICE_CONFIG" ]] || return 1
+    local count
+    count=$(jq -r --arg p "$PRIVOXY_URL" '
+        .env as $e
+        | (if ($e.HTTPS_PROXY // "") == $p then 0 else 1 end)
+        + (if ($e.HTTP_PROXY // "") == $p then 0 else 1 end)
+        + (if ($e.ALL_PROXY // "") == $p then 0 else 1 end)
+        + (if ($e.NO_PROXY // "") == "localhost,127.0.0.1,100.64.0.0/10,.ts.net" then 0 else 1 end)
+        + (if $e.DO_NOT_TRACK == null then 0 else 1 end)
+        + (if $e.OTEL_SDK_DISABLED == null then 0 else 1 end)
+    ' "$SERVICE_CONFIG" 2>/dev/null) || return 1
+    [[ "${count:-0}" -gt 0 ]]
+}
+
+sync_service_env() {
+    if ! command -v jq >/dev/null 2>&1 || [[ ! -f "$SERVICE_CONFIG" ]]; then
+        "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
+        return 0
+    fi
+    service_env_differs || return 0
+    local tmp="${SERVICE_CONFIG}.tmp.$$"
+    if jq --arg p "$PRIVOXY_URL" '
+        .env = ((.env // {})
+          + {HTTPS_PROXY: $p, HTTP_PROXY: $p, ALL_PROXY: $p,
+             NO_PROXY: "localhost,127.0.0.1,100.64.0.0/10,.ts.net"})
+        | del(.env.DO_NOT_TRACK, .env.OTEL_SDK_DISABLED)
+    ' "$SERVICE_CONFIG" > "$tmp"; then
+        mv "$tmp" "$SERVICE_CONFIG"
+        echo "  - Persisted service proxy env updated (applied on the next restart)"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+clear_service_env() {
+    if ! command -v jq >/dev/null 2>&1 || [[ ! -f "$SERVICE_CONFIG" ]]; then
+        "$OPENCODE_BIN" service unset env HTTPS_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env HTTP_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env ALL_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env NO_PROXY >/dev/null 2>&1 || true
+        return 0
+    fi
+    local count
+    count=$(jq -r '.env as $e
+        | (if $e.HTTPS_PROXY == null then 0 else 1 end)
+        + (if $e.HTTP_PROXY == null then 0 else 1 end)
+        + (if $e.ALL_PROXY == null then 0 else 1 end)
+        + (if $e.NO_PROXY == null then 0 else 1 end)
+    ' "$SERVICE_CONFIG" 2>/dev/null) || return 0
+    [[ "${count:-0}" -gt 0 ]] || return 0
+    local tmp="${SERVICE_CONFIG}.tmp.$$"
+    if jq '
+        .env = ((.env // {})
+          | del(.HTTPS_PROXY, .HTTP_PROXY, .ALL_PROXY, .NO_PROXY))
+    ' "$SERVICE_CONFIG" > "$tmp"; then
+        mv "$tmp" "$SERVICE_CONFIG"
+        echo "  - Persisted service proxy env cleared (applied on the next restart)"
+    else
+        rm -f "$tmp"
+    fi
+}
+
 is_port_listening() {
     local port="$1"
     if command -v nc >/dev/null 2>&1; then
@@ -441,25 +573,44 @@ bump_salt() {
 
 LAST_RETRY_AFTER=""
 
-test_ip_quota() {
-    local tmpdir out rc
+probe_model() {
+    local model="$1" tmpdir out rc=0
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/oc-quota.XXXXXX") || return 2
     mkdir -p "$tmpdir/config/opencode" "$tmpdir/data"
     cat > "$tmpdir/config/opencode/opencode.json" <<EOF
-{"$schema":"https://opencode.ai/config.json","model":"opencode/deepseek-v4.1-flash-free"}
+{"$schema":"https://opencode.ai/config.json","model":"$model"}
 EOF
     out=$(XDG_CONFIG_HOME="$tmpdir/config" XDG_DATA_HOME="$tmpdir/data" \
         HTTPS_PROXY="$PRIVOXY_URL" HTTP_PROXY="$PRIVOXY_URL" ALL_PROXY="$PRIVOXY_URL" \
         NO_PROXY="localhost,127.0.0.1" \
-        timeout 20 "$OPENCODE_BIN" run --standalone -m opencode/deepseek-v4.1-flash-free "1+1" 2>&1)
-    rc=$?
+        timeout 20 "$OPENCODE_BIN" run --standalone -m "$model" "1+1" 2>&1) || rc=$?
     rm -rf "$tmpdir"
-    LAST_RETRY_AFTER=""
     if printf %s "$out" | grep -qi -E "Free usage limit reached|FreeUsageLimitError|used today.s free messages|RateLimit|QuotaExceeded|429"; then
         return 1
     fi
     if [[ $rc -eq 0 ]]; then
         return 0
+    fi
+    return 2
+}
+
+test_ip_quota() {
+    local model rc quota_seen=0
+    LAST_PROBE_MODEL=""
+    LAST_RETRY_AFTER=""
+    for model in "${PROBE_MODELS[@]}"; do
+        if probe_model "$model"; then
+            LAST_PROBE_MODEL="$model"
+            return 0
+        else
+            rc=$?
+        fi
+        if [[ $rc -eq 1 ]]; then
+            quota_seen=1
+        fi
+    done
+    if [[ $quota_seen -eq 1 ]]; then
+        return 1
     fi
     return 2
 }
@@ -495,7 +646,7 @@ ensure_unexhausted_ip() {
         printf "  [%d/%d] Probing IP %s ... " "$attempt" "$max_attempts" "$cur_ip"
 
         if test_ip_quota; then
-            echo "✓ ACTIVE (fresh quota verified)"
+            echo "✓ ACTIVE (fresh quota verified with ${LAST_PROBE_MODEL})"
             return 0
         else
             rc=$?
@@ -504,7 +655,7 @@ ensure_unexhausted_ip() {
                 sleep 1
                 wait_for_warp_traffic 6 >/dev/null 2>&1 || true
                 if test_ip_quota; then
-                    echo "✓ ACTIVE (fresh quota verified)"
+                    echo "✓ ACTIVE (fresh quota verified with ${LAST_PROBE_MODEL})"
                     return 0
                 fi
                 rc=$?
@@ -525,7 +676,7 @@ ensure_unexhausted_ip() {
                 echo "      Check: $WARP_CLI status && nc -zv 127.0.0.1 ${WARP_PORT}"
                 return 2
             fi
-            echo "⚠️ EXHAUSTED by another user in region."
+            echo "⚠️ EXHAUSTED for all probed free models on this IP."
             if [[ $attempt -lt $max_attempts ]]; then
                 echo "      Rotating to fresh Cloudflare WARP IP..."
                 bump_salt
@@ -539,11 +690,12 @@ ensure_unexhausted_ip() {
     done
 
     echo "❌ Warning: Unable to confirm an unexhausted IP after $max_attempts attempts."
+    echo "  ℹ️  Probed free models: ${PROBE_MODELS[*]}"
+    echo "  ℹ️  Free-tier quota is per model as well as per IP; all probed models are exhausted on this egress IP."
     if [[ -n "$LAST_RETRY_AFTER" ]]; then
         local hrs=$((LAST_RETRY_AFTER / 3600))
         local mins=$(((LAST_RETRY_AFTER % 3600) / 60))
         echo "  ℹ️  Gateway retry-after: ${LAST_RETRY_AFTER}s (~${hrs}h ${mins}m, daily free bucket resets at 00:00 UTC / 05:30 IST)."
-        echo "  ℹ️  Note: Regional WARP egress pool is currently exhausted on opencode.ai."
     fi
     local direct_ip
     direct_ip=$(get_direct_ip)
@@ -570,14 +722,9 @@ enable_proxy() {
         return 1
     fi
     
-    echo "[3/4] Setting OpenCode service proxy environment variables..."
-    "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
-    
+    echo "[3/4] Ensuring OpenCode service proxy environment variables..."
+    sync_service_env
+
     echo "[4/4] Restarting OpenCode service..."
     "$OPENCODE_BIN" service restart >/dev/null 2>&1 || pkill -f "opencode serve" >/dev/null 2>&1 || true
     
@@ -596,11 +743,8 @@ enable_proxy() {
 
 disable_proxy() {
     echo "==> Disabling OpenCode WARP Proxy..."
-    echo "[1/2] Unsetting OpenCode proxy environment variables..."
-    "$OPENCODE_BIN" service unset env HTTPS_PROXY >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env HTTP_PROXY >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env ALL_PROXY >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env NO_PROXY >/dev/null 2>&1 || true
+    echo "[1/2] Clearing OpenCode proxy environment variables..."
+    clear_service_env
     
     echo "[2/2] Restarting OpenCode service..."
     "$OPENCODE_BIN" service restart >/dev/null 2>&1 || true
@@ -683,14 +827,13 @@ reset_identity() {
         fi
     done
 
-    # Configure OpenCode service proxy settings without DO_NOT_TRACK (avoids anti-bot scrutiny)
-    "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
-    
+    # Persist the proxy env without restarting the service: `service set env`
+    # bounces it, and every bounce injects a restart continuation into each live
+    # thread. The single restart at [5/5] applies any change that is still needed.
+    # Keeping the service up here also means the tunnel is verified before the
+    # one intentional restart, instead of leaving every thread dead for ~2 minutes.
+    sync_service_env
+
     echo "[3/5] Rotating Cloudflare WARP egress IP..."
     trigger_key_rotation || true
 
@@ -718,6 +861,9 @@ reset_identity() {
     fi
 
     NEW_IP=$(get_proxy_ip)
+    local active_model configured
+    active_model="${LAST_PROBE_MODEL:-${PROBE_MODELS[0]}}"
+    configured="$(configured_model || true)"
 
     echo "✓ RESILIENT RESET COMPLETE"
     echo "  - Previous IP:            ${OLD_IP}"
@@ -726,9 +872,15 @@ reset_identity() {
     echo "  - Local DB Projects:      Preserved (Useful identifiers untouched)"
     echo "  - Client Header:          cli (Standard)"
     echo "  - Directory Path:         Sanitized on-the-fly"
-    echo "  - Live Model Test:        opencode/deepseek-v4.1-flash-free (free tier)"
+    echo "  - Live Model Test:        ${active_model} (free tier)"
     echo "  - Quota Status:           100% Verified & Active"
     echo "  - Correlation to Past:    0%"
+    if [[ -z "${OPENCODE_PROBE_MODEL:-}" && -n "$configured" && "$configured" != "$active_model" ]]; then
+        echo ""
+        echo "  ⚠️  Configured model ${configured} is exhausted."
+        echo "      Verified instead with ${active_model}."
+        echo "      Run: $0 model ${active_model}"
+    fi
     release_lock
     trap - EXIT INT TERM
 }
@@ -841,11 +993,17 @@ configure_title_agent() {
         "$HOME/.opencode/opencode.jsonc"
         "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.jsonc"
     )
+    local title_model
+    title_model="$(configured_model || true)"
+    if [[ -z "$title_model" ]]; then
+        title_model="${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}"
+    fi
     
     local updater_script='
 import sys, re
 
 path = sys.argv[1]
+model = sys.argv[2]
 try:
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
@@ -859,14 +1017,14 @@ if re.search(r"\"title\"\s*:\s*\{[^}]*\"model\"", content):
 if "\"agents\"" in content:
     new_content = re.sub(
         r"(\"agents\"\s*:\s*\{)",
-        r"\1\n    \"title\": {\n      \"model\": \"opencode/deepseek-v4.1-flash-free\"\n    },",
+        r"\1\n    \"title\": {\n      \"model\": \"" + model + "\"\n    },",
         content,
         count=1
     )
 else:
     new_content = re.sub(
         r"\{",
-        "{\n  \"agents\": {\n    \"title\": {\n      \"model\": \"opencode/deepseek-v4.1-flash-free\"\n    }\n  },",
+        "{\n  \"agents\": {\n    \"title\": {\n      \"model\": \"" + model + "\"\n    }\n  },",
         content,
         count=1
     )
@@ -878,7 +1036,7 @@ print("✓ Configured title agent in " + path)
 
     for p in "${config_paths[@]}"; do
         if [[ -f "$p" ]]; then
-            python3 -c "$updater_script" "$p" 2>/dev/null || true
+            python3 -c "$updater_script" "$p" "$title_model" 2>/dev/null || true
             break
         fi
     done
@@ -1021,10 +1179,8 @@ set_upstream_proxy() {
     if [[ -n "$PRIVOXY_BIN" ]]; then
         "$PRIVOXY_BIN" "$PRIVOXY_CONF" >/dev/null 2>&1 || true
     fi
-    "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
+    sync_service_env
+    "$OPENCODE_BIN" service restart >/dev/null 2>&1 || true
     bump_salt
     echo "✓ Privoxy upstream set to: ${spec} (${forward_line})"
 }
@@ -1035,11 +1191,15 @@ rotate_from_lists() {
     trap 'release_lock' EXIT INT TERM
     echo "==> Fetching public proxy lists & probing ${sample_size} random proxies against opencode.ai..."
 
+    local probe_model="${OPENCODE_PROBE_MODEL:-${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}}"
+    probe_model="${probe_model#opencode/}"
+
     local winner
-    winner=$(python3 - "$sample_size" <<'PY'
-import urllib.request, concurrent.futures, subprocess, sys, random, os
+    winner=$(python3 - "$sample_size" "$probe_model" <<'PY'
+import urllib.request, concurrent.futures, subprocess, sys, random, os, json
 
 sample_size = int(sys.argv[1]) if len(sys.argv) > 1 else 400
+probe_model = sys.argv[2] if len(sys.argv) > 2 else "deepseek-v4.1-flash-free"
 sources = [
     ("socks5", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt"),
     ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt"),
@@ -1084,7 +1244,7 @@ def test_one(item):
         "-H", "x-opencode-client: cli",
         "-H", f"x-opencode-project: {salt[:40]}",
         "-H", f"x-opencode-session-id: ses_{salt}",
-        "-d", '{"model": "deepseek-v4.1-flash-free", "max_tokens": 1, "messages": [{"role": "user", "content": "1"}]}'
+        "-d", json.dumps({"model": probe_model, "max_tokens": 1, "messages": [{"role": "user", "content": "1"}]})
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     for line in res.stdout.splitlines():
@@ -1123,6 +1283,65 @@ PY
     release_lock
     trap - EXIT INT TERM
     return 1
+}
+
+show_model() {
+    local configured
+    configured="$(configured_model || true)"
+    echo "Configured model: ${configured:-unknown}"
+    echo "Probe order:      ${PROBE_MODELS[*]}"
+    echo "Last verified:    ${LAST_PROBE_MODEL:-not probed this run}"
+}
+
+set_model() {
+    local new="$1" path updated=0
+    if [[ -z "$new" ]]; then
+        echo "Usage: $0 model <provider/model>" >&2
+        return 1
+    fi
+    for path in \
+        "${CONFIG_DIR}/opencode.json" \
+        "${CONFIG_DIR}/opencode.jsonc" \
+        "${HOME}/.opencode/opencode.json" \
+        "${HOME}/.opencode/opencode.jsonc"; do
+        [[ -f "$path" ]] || continue
+        cp -p "$path" "${path}.bak-model-$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+        if python3 - "$path" "$new" <<'PY'
+import re, sys
+path, new = sys.argv[1], sys.argv[2]
+try:
+    text = open(path, encoding="utf-8").read()
+except Exception as e:
+    print(f"cannot read {path}: {e}", file=sys.stderr)
+    sys.exit(1)
+new_text, count = re.subn(
+    r'("model"\s*:\s*")opencode/[^"]+(")',
+    lambda m: m.group(1) + new + m.group(2),
+    text,
+)
+if count == 0:
+    new_text, count = re.subn(r'\{', '{\n  "model": "' + new + '",', text, count=1)
+if count == 0:
+    print("no model field found", file=sys.stderr)
+    sys.exit(1)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(new_text)
+print(f"updated {count} model field(s)")
+PY
+        then
+            updated=1
+            echo "✓ Configured model set to $new in $path"
+            break
+        fi
+    done
+    if [[ $updated -ne 1 ]]; then
+        echo "❌ No OpenCode config found to update." >&2
+        return 1
+    fi
+    echo "==> Restarting OpenCode service to load the new model..."
+    "$OPENCODE_BIN" service restart >/dev/null 2>&1 || pkill -f "opencode serve" >/dev/null 2>&1 || true
+    sleep 1
+    echo "✓ Model switch complete. Verify with: $0 test"
 }
 
 # ------------------------------------------------------------------------------
@@ -1171,11 +1390,19 @@ case "$1" in
         configure_title_agent
         backfill_session_titles
         ;;
+    model|set-model)
+        shift
+        if [[ $# -eq 0 ]]; then
+            show_model
+        else
+            set_model "$1"
+        fi
+        ;;
     status)
         show_status
         ;;
     *)
-        echo "Usage: opencode-proxy {on|off|rotate|reset|lists [N]|upstream <url>|resume|test|titles|run <args>|guard|status}"
+        echo "Usage: opencode-proxy {on|off|rotate|reset|lists [N]|upstream <url>|resume|test|titles|model [name]|run <args>|guard|status}"
         exit 1
         ;;
 esac
