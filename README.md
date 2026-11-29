@@ -43,6 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/pritkr/opencode-warp-proxy/main/ins
 - [Automatic Retry Runner](#-automatic-retry-runner-run)
 - [Model Selection Gotcha](#-model-selection-gotcha)
 - [Architecture & File Structure](#-architecture--file-structure)
+- [Documentation](#-documentation)
 - [Compatibility](#-compatibility)
 - [License](#-license)
 
@@ -100,12 +101,12 @@ opencode-proxy <command>
 
 | Command | Action |
 | :--- | :--- |
-| **`reset`** | **Full Privacy & Quota Reset:** Generates a new random project ID, rotates Cloudflare IP, flushes memory caches, restarts daemon, and **actively tests up to 8 IPs** until an unexhausted quota is confirmed. |
+| **`reset`** | **Full Privacy & Quota Reset:** Generates a new rotation salt, rotates the Cloudflare IP, restarts Privoxy, **actively tests up to 8 IPs** until an unexhausted quota is confirmed, then restarts the daemon. |
 | **`rotate`** | Rotates Cloudflare WARP egress IP and verifies the new IP has fresh quota (retrying automatically if exhausted). |
 | **`test`** | **Quota Diagnostic:** Probes the current egress IP against OpenCode and reports whether quota is active or exhausted. |
 | **`titles`** | **Fix Thread Titles:** Ensures the `title` agent is configured with `deepseek-v4.1-flash-free` and automatically backfills descriptive titles for all untitled sessions. |
 | **`status`** | Displays WARP connection status, Privoxy state, direct & proxy egress IPs, and current active identity profile. |
-| **`on`** | Configures WARP proxy mode, starts Privoxy, sets OpenCode daemon proxy environment variables, and enables the privacy plugin. |
+| **`on`** | Configures WARP proxy mode, starts Privoxy, sets OpenCode daemon proxy environment variables, and restarts the service. |
 | **`off`** | Disables proxy environment variables in OpenCode and routes traffic directly. |
 | **`run <args>`** | Runs an OpenCode prompt with automatic 3x retry and IP rotation if a rate limit is hit. |
 
@@ -124,25 +125,38 @@ Here is exactly what happens under the hood:
 ```
 [opencode-proxy reset]
         │
-        ├── 1. Generate Fresh Cryptographic Rotation Salt
+        ├── 1. Acquire Reset Lock
+        │      └── Refuses concurrent manual and plugin-triggered resets
+        │
+        ├── 2. Repair the Tunnel
+        │      └── Ensure WARP proxy mode, Privoxy listener, and live WARP traffic
+        │
+        ├── 3. Generate Fresh Cryptographic Rotation Salt
         │      ├── Telemetry Salt: Fresh 32-character hex salt in identity.json
         │      └── Local Database Preserved: Project records, worktrees & sessions
         │          in opencode.db remain 100% UNTOUCHED (useful identifiers intact!)
         │
-        ├── 2. Clean Environment & Telemetry Flags
-        │      ├── Unset DO_NOT_TRACK & OTEL (prevents gateway anti-bot throttling)
-        │      └── Clear past FreeUsageLimitError banners from session records
+        ├── 4. Clean Environment & Telemetry Flags
+        │      ├── Unset DO_NOT_TRACK & OTEL_SDK_DISABLED
+        │      └── Truncate opencode.log (save evidence before resetting!)
         │
-        ├── 3. Rotate Cloudflare WARP Egress IP (warp-cli tunnel rotate-keys)
-        │      └── Requests a fresh Anycast public IP from Cloudflare's regional pool
+        ├── 5. Write Service Proxy Environment
+        │      └── HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY
         │
-        ├── 4. Restart Background Daemon (opencode service restart)
-        │      └── Flushes in-memory connection pools & loads the new salt
+        ├── 6. Rotate Cloudflare WARP Egress IP (warp-cli tunnel rotate-keys)
+        │      └── Restart Privoxy so it drops connections to the old tunnel
         │
-        └── 5. Multi-Attempt Quota Verification (Self-Healing Loop)
-               └── Actively probes the new IP against OpenCode. If another user
-                   in the region exhausted that specific IP, it automatically
-                   rotates again (up to 8 attempts) until a 100% clean IP is locked in!
+        ├── 7. Multi-Attempt Quota Verification (Self-Healing Loop)
+        │      └── Run a real `opencode run --standalone` probe. If another user
+        │          in the region exhausted that IP, rotate again (up to 8 attempts)
+        │          until a clean IP is verified.
+        │
+        ├── 8. Restart Background Daemon (opencode service restart)
+        │      └── Loads the new salt and service environment
+        │
+        └── 9. Report
+               └── Non-zero exit if no clean IP was verified, leaving the tunnel
+                   healthy with the fresh salt.
 ```
 
 > [!NOTE]
@@ -151,6 +165,9 @@ Here is exactly what happens under the hood:
 > - Project A and Project B get **different** virtual project IDs on the server and do not share a quota bucket. Working in Project A will **never** quickly exhaust Project B's quota!
 > - When `opencode-proxy reset` is run, the salt rotates outgoing project IDs for the server while keeping your local workspace and database identifiers completely intact.
 > - The plugin also subscribes to `session.error` events to trigger background self-healing rotation automatically if a limit is reached.
+
+> [!WARNING]
+> **Duplicate service process on OpenCode `v2.4.2`:** `opencode service restart` can return success while leaving a second `opencode serve` process behind. The service stays reachable, but the next restart may fail with `port 49374 already in use`. See [Field Notes §7](docs/FIELD-NOTES.md#7-opencode-service-restart-leaves-a-duplicate-serve-process) for the workaround.
 
 ---
 
@@ -220,9 +237,19 @@ opencode-proxy titles
 | Path | Purpose |
 | :--- | :--- |
 | `~/.local/bin/opencode-proxy` | Main control script (symlinked to `~/.opencode/bin/opencode-proxy`). |
-| `~/.config/opencode/plugins/privacy-shield.js` | OpenCode plugin that hooks `model.request` and injects randomized headers. |
-| `~/.config/opencode/identity.json` | Stores the active randomized 40-char project ID and directory token. |
+| `~/.config/opencode/plugins/privacy-shield.js` | The only plugin copy: sanitizes `model.request` headers, supervises auto-resume, and spawns resets. |
+| `~/.config/opencode/plugins/reset-in-background.sh` | Lock-protected wrapper used by the plugin to run `opencode-proxy reset`. |
+| `~/.config/opencode/identity.json` | Rotation salt (32-char hex) and client ID used to derive virtual project IDs. |
 | `~/.config/opencode/privoxy.conf` | User-space Privoxy configuration with `forward-socks5 / 127.0.0.1:40000 .`. |
+| `~/.local/share/opencode/log/privacy-shield.log` | Plugin decisions, sanitized headers, and reset/resume events. |
+
+---
+
+## 📚 Documentation
+
+- [Operations & Verification](docs/OPERATIONS.md) — reset lifecycle, health checks, safe service restart, log reference, and two-machine sync.
+- [Field Notes](docs/FIELD-NOTES.md) — symptoms, root causes, and fixes from a real two-machine deployment, plus the open duplicate-process issue.
+- [macOS Notes](docs/MACOS.md) — Homebrew Privoxy, WARP, service environment, remote access, and verification commands.
 
 ---
 
