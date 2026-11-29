@@ -700,7 +700,7 @@ reset_identity() {
 
     echo "[4/5] Actively testing & verifying quota on egress IP (auto-rotating if exhausted)..."
     local quota_ok=0
-    if ensure_unexhausted_ip 5; then
+    if ensure_unexhausted_ip 8; then
         quota_ok=1
     fi
 
