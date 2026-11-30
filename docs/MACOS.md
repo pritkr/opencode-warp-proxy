@@ -214,6 +214,30 @@ Reconnect and check `opencode-proxy status` before assuming the reset failed.
 
 ---
 
+## Model Selection on the Mac
+
+The Mac and laptop can share the Wi-Fi and the WARP setup while having
+different free-model quota buckets. If `reset` reports every IP exhausted but
+another free model works through the same tunnel, the problem is the model,
+not the egress IP. See [Field Notes §9](FIELD-NOTES.md#9-one-exhausted-model-made-every-ip-look-exhausted).
+
+```bash
+opencode-proxy model                               # show configured model and probe order
+opencode-proxy model opencode/flint-40b-free       # switch model, build agent, and title agent
+opencode-proxy test
+opencode run "Reply with exactly: OK"
+```
+
+The `model` command updates the top-level model, the build agent, and the
+title agent, then restarts the service. Changing only the top-level model is
+not enough: `opencode run` uses the build agent's model.
+
+During field verification the CLI header sometimes still showed the previous
+model name while the request succeeded. Treat the response and exit code as
+the verification signal, not that label.
+
+---
+
 ## Verification Checklist
 
 ```bash
@@ -240,7 +264,7 @@ Expected:
 
 - `WARP egress: Confirmed`
 - `Proxy IP` different from `Direct IP`
-- `✓ ACTIVE (fresh quota verified)`
+- `✓ ACTIVE (fresh quota verified with opencode/<model>)`
 - All three proxy variables in `opencode service get`
 - Exactly one `opencode serve --service` process
 - Only one `privacy-shield.js`, in `~/.config/opencode/plugins/`

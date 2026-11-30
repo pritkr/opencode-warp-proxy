@@ -32,6 +32,7 @@ verify it.
 | 6 | Duplicate hooks and resume storms | Two plugin copies were auto-loaded, plus a legacy second supervisor | Fixed |
 | 7 | `opencode service restart` leaves two `serve` processes | Upstream restart race in OpenCode `v2.4.2` | **Open** (workaround below) |
 | 8 | Remote shell times out during `reset` | WARP/Privoxy renegotiation briefly interrupts the remote path | Operational note |
+| 9 | `reset` reported all 8 IPs `EXHAUSTED` while other free models worked | Free-tier quota is per model **and** per IP; the probe hard-coded one exhausted model | Fixed |
 
 ---
 
@@ -450,6 +451,68 @@ though the reset is still running correctly.
 
 ---
 
+## 9. One Exhausted Model Made Every IP Look Exhausted
+
+### Symptom
+
+On the macOS machine, `opencode-proxy reset` rotated through 8 distinct WARP
+IPs and reported each one `EXHAUSTED`. At the same time, real requests through
+the same WARP tunnel worked with other free models. Both machines were on the
+same Wi-Fi and used the same script and plugin.
+
+### Root cause
+
+The free tier enforces quota **per model as well as per egress IP**. The quota
+probe was hard-coded to `opencode/deepseek-v4.1-flash-free`:
+
+```bash
+timeout 20 opencode run --standalone -m opencode/deepseek-v4.1-flash-free "1+1"
+```
+
+When that model's daily bucket was empty, the probe returned `Free usage limit
+reached` on every IP — including IPs where `flint-40b-free`, `beam-free`,
+`hy4-flash-free`, and `nemotron-3.5-lightning-free` still had quota. The reset
+loop interpreted that as regional IP exhaustion and burned all 8 rotations.
+
+The same error also appeared on a **direct** (non-WARP) connection, proving the
+tunnel was healthy and the failure was model-specific.
+
+### Fix
+
+`test_ip_quota` now walks a probe list instead of a single model:
+
+1. `$OPENCODE_PROBE_MODEL`, if set.
+2. The model from the active `opencode.json`/`opencode.jsonc`.
+3. Known free models: `deepseek-v4.1-flash-free`, `flint-40b-free`,
+   `beam-free`, `hy4-flash-free`, `nemotron-3.5-lightning-free`.
+
+An IP is considered exhausted only when **all** probed models return a quota
+error. If any model succeeds, `reset` reports the model it verified with and
+prints a hint to switch the configured model. The new `opencode-proxy model`
+command updates `model`, `agents.build.model`, and `agents.title.model` and
+restarts the service so the switch takes effect.
+
+### Verify
+
+```bash
+opencode-proxy model                       # show configured model and probe order
+opencode-proxy test                        # prints the model that passed
+opencode-proxy model opencode/flint-40b-free
+opencode run "Reply with exactly: OK"
+```
+
+Expected probe output:
+
+```text
+[1/1] Probing IP 2a09:... ... ✓ ACTIVE (fresh quota verified with opencode/flint-40b-free)
+```
+
+If `test` reports all probed models exhausted on every rotated IP, it is a
+genuine IP-level exhaustion (or every selected model's bucket is empty). Wait
+for the free daily reset or use a different upstream.
+
+---
+
 ## Regression Guards
 
 Before shipping a change, confirm:
@@ -458,6 +521,9 @@ Before shipping a change, confirm:
 - [ ] `opencode-proxy rotate` does not modify the plugin file.
 - [ ] `opencode-proxy test` performs a real `opencode run --standalone`, not
       a curl request.
+- [ ] A quota error from one free model does not mark the IP exhausted while
+      another free model still works.
+- [ ] `opencode-proxy model <name>` updates top-level, build, and title models.
 - [ ] Privoxy is restarted after every WARP key rotation.
 - [ ] `opencode service get` still contains all three proxy variables.
 - [ ] `NO_PROXY` still includes `100.64.0.0/10` and `.ts.net` if Tailscale is

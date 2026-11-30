@@ -103,8 +103,9 @@ opencode-proxy <command>
 | :--- | :--- |
 | **`reset`** | **Full Privacy & Quota Reset:** Generates a new rotation salt, rotates the Cloudflare IP, restarts Privoxy, **actively tests up to 8 IPs** until an unexhausted quota is confirmed, then restarts the daemon. |
 | **`rotate`** | Rotates Cloudflare WARP egress IP and verifies the new IP has fresh quota (retrying automatically if exhausted). |
-| **`test`** | **Quota Diagnostic:** Probes the current egress IP against OpenCode and reports whether quota is active or exhausted. |
-| **`titles`** | **Fix Thread Titles:** Ensures the `title` agent is configured with `deepseek-v4.1-flash-free` and automatically backfills descriptive titles for all untitled sessions. |
+| **`test`** | **Quota Diagnostic:** Probes the current egress IP against OpenCode with the configured model and free-model fallbacks, reporting which model passed. |
+| **`model [name]`** | **Show or switch model:** With no argument, print the configured model and probe order. With a `provider/model` argument, update the top-level, build, and title agent models and restart the service. |
+| **`titles`** | **Fix Thread Titles:** Ensures the `title` agent uses the configured model and automatically backfills descriptive titles for all untitled sessions. |
 | **`status`** | Displays WARP connection status, Privoxy state, direct & proxy egress IPs, and current active identity profile. |
 | **`on`** | Configures WARP proxy mode, starts Privoxy, sets OpenCode daemon proxy environment variables, and restarts the service. |
 | **`off`** | Disables proxy environment variables in OpenCode and routes traffic directly. |
@@ -147,9 +148,10 @@ Here is exactly what happens under the hood:
         │      └── Restart Privoxy so it drops connections to the old tunnel
         │
         ├── 7. Multi-Attempt Quota Verification (Self-Healing Loop)
-        │      └── Run a real `opencode run --standalone` probe. If another user
-        │          in the region exhausted that IP, rotate again (up to 8 attempts)
-        │          until a clean IP is verified.
+        │      └── Run a real `opencode run --standalone` probe against the
+        │          configured model, then free-model fallbacks. Rotate again
+        │          (up to 8 attempts) only if every probed model is exhausted
+        │          on that IP. The output names the model that passed.
         │
         ├── 8. Restart Background Daemon (opencode service restart)
         │      └── Loads the new salt and service environment
@@ -185,11 +187,25 @@ If OpenCode exits with `Free usage limit reached`, the script intercepts the err
 
 ## ⚠️ Model Selection Gotcha
 
-For free-tier usage without an OpenCode Go subscription, always use the standard base model:
+For free-tier usage without an OpenCode Go subscription, use a standard base
+model. Quota is enforced **per model as well as per IP**, so one exhausted
+model does not mean the tunnel is exhausted:
 
 ```bash
-opencode run -m opencode/deepseek-v4.1-flash-free "Your message"
+opencode-proxy model                             # show configured model and probe order
+opencode-proxy model opencode/flint-40b-free     # switch model (also updates build/title agents)
+opencode run "Your message"
 ```
+
+`reset` probes the configured model first, then
+`deepseek-v4.1-flash-free`, `flint-40b-free`, `beam-free`,
+`hy4-flash-free`, and `nemotron-3.5-lightning-free`. Set
+`OPENCODE_PROBE_MODEL=opencode/<model>` to probe only one model. If the reset
+verifies a different model than the one configured, it prints the exact
+`opencode-proxy model <name>` command to switch.
+
+See [Field Notes §9](docs/FIELD-NOTES.md#9-one-exhausted-model-made-every-ip-look-exhausted)
+for the incident that motivated this.
 
 > [!WARNING]
 > Avoid compute-heavy model variants like `#high` or `#max` (e.g. `deepseek-v4.1-flash-free#max`) on the free tier. These variants trigger OpenCode Go subscription requirements (`FreeUsageLimitError`) regardless of IP.
