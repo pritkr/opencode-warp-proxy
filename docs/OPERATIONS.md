@@ -159,6 +159,8 @@ Expected:
 - A normal `ses_...` session ID, not a 64-hex digest.
 - `[reset] ...` lines only when a reset was actually requested.
 - No repeated `[auto-resume]` dispatches beyond 10 per session per 5 minutes.
+- No second resume inside 90 seconds for the same session.
+- Only recent quota failures are resumed; restart/network recovery is left to OpenCode.
 
 ---
 

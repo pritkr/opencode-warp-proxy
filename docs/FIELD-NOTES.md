@@ -317,6 +317,33 @@ ls -la ~/.opencode/plugins/privacy-shield.js 2>/dev/null   # should not exist
 Only one copy should be present. The plugin log should show one sanitization
 line per request and resume decisions within the 10-per-5-minute budget.
 
+### Additional hardening from macOS field testing
+
+Duplicate continuations were still observed after a service restart: OpenCode's
+own restart recovery and the plugin watchdog both resumed the same thread, and
+several loaded plugin contexts could each decide that no resume had been sent.
+The current plugin and wrapper add:
+
+- A 90-second per-session resume cooldown and a 10-minute quota-failure window.
+- A per-session file lock so several plugin contexts cannot dispatch the same
+  resume.
+- Cleanup of previous interval timers on plugin reload.
+- The watchdog only handles recent quota failures; ordinary restart/network
+  recovery is left to OpenCode.
+- The detached wrapper resumes the thread after a reset, but only after the
+  service is healthy and after checking that OpenCode did not already resume it.
+- Stale reset/probe locks and flags are recovered by age/PID instead of
+  blocking recovery forever.
+
+Verify with:
+
+```bash
+shasum -a 256 ~/.config/opencode/plugins/privacy-shield.js \
+              ~/.config/opencode/plugins/reset-in-background.sh
+```
+
+Both machines should show the same hashes as `plugins/` in this repository.
+
 ---
 
 ## 7. `opencode service restart` Leaves a Duplicate `serve` Process
