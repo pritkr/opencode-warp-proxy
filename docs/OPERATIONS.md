@@ -16,7 +16,7 @@ installed. For the history behind these checks, see
 | OpenCode service port | `49374` in the observed deployment; confirm with `opencode service get` |
 | Proxy variables | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` = `http://127.0.0.1:8118` |
 | Bypass list | `NO_PROXY=localhost,127.0.0.1,100.64.0.0/10,.ts.net` |
-| Quota probe | Real `opencode run --standalone`, 20-second timeout |
+| Quota probe | Real `opencode run --standalone`, 20-second timeout, configured model plus free-model fallbacks |
 | `reset` probes | Up to 8 IPs |
 | `rotate` probes | Up to 6 IPs |
 
@@ -53,9 +53,11 @@ installed. For the history behind these checks, see
    `ALL_PROXY`, and `NO_PROXY` in the OpenCode service configuration.
 6. **Rotate the WARP key.** Call `warp-cli tunnel rotate-keys`, then stop and
    restart Privoxy so it drops connections to the old tunnel.
-7. **Probe until a clean IP is found.** Run the real quota probe. If the IP is
-   exhausted, rotate again and repeat, up to 8 attempts. Network failures are
-   retried separately from quota failures.
+7. **Probe until a clean IP is found.** Run the real quota probe against the
+   configured model, then known free models as fallbacks. An IP is considered
+   exhausted only when *all* probed models return a quota error. If so, rotate
+   again and repeat, up to 8 attempts. Network failures are retried separately
+   from quota failures.
 8. **Restart the service.** Load the new environment and salt into the
    background service.
 9. **Report the result.** If no clean IP could be verified, exit non-zero but
@@ -101,7 +103,7 @@ Expected:
 
 ```text
 ==> Testing current IP quota against OpenCode...
-  [1/1] Probing IP 2a09:... ... ✓ ACTIVE (fresh quota verified)
+  [1/1] Probing IP 2a09:... ... ✓ ACTIVE (fresh quota verified with opencode/flint-40b-free)
 ```
 
 Exit code `0` means active. Exit code `1` means the IP is exhausted. Exit code
@@ -157,6 +159,48 @@ Expected:
 - A normal `ses_...` session ID, not a 64-hex digest.
 - `[reset] ...` lines only when a reset was actually requested.
 - No repeated `[auto-resume]` dispatches beyond 10 per session per 5 minutes.
+
+---
+
+## Switching Models
+
+Free-tier quota is enforced per model as well as per egress IP. A model can be
+exhausted while other free models still work through the same tunnel. The
+probe tries the configured model first and then these fallbacks:
+
+```text
+$OPENCODE_PROBE_MODEL (if set)
+configured model from opencode.json / opencode.jsonc
+opencode/deepseek-v4.1-flash-free
+opencode/flint-40b-free
+opencode/beam-free
+opencode/hy4-flash-free
+opencode/nemotron-3.5-lightning-free
+```
+
+Inspect and switch models:
+
+```bash
+opencode-proxy model                                 # show configured model and probe order
+opencode-proxy model opencode/flint-40b-free         # switch model
+opencode-proxy test                                  # verify the new model
+```
+
+`model <name>` updates `model`, `agents.build.model`, and `agents.title.model`
+in the active config, saves a timestamped backup, and restarts the service.
+This matters because `opencode run` uses the **build agent** model; changing
+only the top-level `model` can still leave runs pinned to the old model.
+
+To probe only one model without changing the client config:
+
+```bash
+OPENCODE_PROBE_MODEL=opencode/beam-free opencode-proxy test
+```
+
+> [!NOTE]
+> The `reset` output names the model it verified with. If that differs from
+> the configured model, it prints the exact `opencode-proxy model <name>`
+> command to switch.
 
 ---
 
@@ -259,7 +303,7 @@ Sync the **script** and **plugin**; let each machine generate its own identity.
 | `Managed service port 49374 ... already in use` | Duplicate/stale `serve` process; see safe restart. |
 | `event stream disconnected ... ECONNRESET` | Client lost the service during a restart; usually recovers. |
 | `cli process failed` with `ServeError` | Service failed to bind; check the port holder. |
-| `Free usage limit reached` | Quota exhausted on the current egress IP; run `opencode-proxy reset`. |
+| `Free usage limit reached` | Quota exhausted for the model on the current egress IP; try `opencode-proxy model <name>` or `opencode-proxy reset`. |
 | `ECONNREFUSED` for an MCP server | That MCP server is down; unrelated to the proxy. |
 
 ### `~/.local/share/opencode/log/privacy-shield.log`
@@ -312,8 +356,12 @@ service environment, and restarts the service.
    - Confirm `Proxy IP` is reachable and differs from `Direct IP`.
 
 4. **`test` exits `1` (quota exhausted).**
+   - Check which models were probed. One exhausted model does not mean the IP
+     is exhausted; switch with `opencode-proxy model <name>` if another free
+     model passed.
    - Run `opencode-proxy reset` to rotate the key and probe up to 8 IPs.
-   - If all 8 are exhausted, the regional WARP pool is saturated; wait for the
+   - If every probed model fails on all 8 IPs, the regional WARP pool is
+     saturated (or all selected models' daily buckets are empty). Wait for the
      daily reset or use a different upstream.
 
 5. **Requests fail even though `test` passes.**
