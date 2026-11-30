@@ -4,10 +4,10 @@
  * 
  * - Anonymizes telemetry headers per project using cryptographic HMAC salting.
  * - Preserves all useful local identifiers in OpenCode (project DB, worktree, session history).
- * - Hooks "retry" and subscribes to session lifecycle events to automatically recover
- *   from rate limits, network resets, timeouts, and interruptions.
- * - Includes a background watchdog supervisor that detects any stalled or failed threads
- *   and automatically dispatches in-thread resume prompts.
+ * - Hooks "retry" and session lifecycle events to recover from quota/rate-limit
+ *   failures by rotating the proxy in the background and resuming the thread once.
+ * - Leaves ordinary restart/network recovery to OpenCode itself, so a restart does
+ *   not produce a second continuation from this plugin.
  */
 
 import fs from "node:fs";
@@ -30,11 +30,14 @@ import { execFile } from "node:child_process";
 // ---------------------------------------------------------------------------
 const AUTO_RESUME_ENABLED = true;
 
-// The marker is also the dedupe key in chatHasResumePrompt() — change both together.
-// "continue where you left off" matches the legacy "Please continue…" text as well,
-// but deliberately not the core's "Continue from where you left off" restart notice,
-// which would otherwise inflate the resume budget.
-const RESUME_MARKER = "continue where you left off";
+// Both the plugin's resume text and OpenCode's own restart-recovery notice count
+// as a resume. Counting only the plugin text let the core's
+// "Continue from where you left off…" notice and a plugin resume land in the same
+// minute, which is exactly the double-continuation seen after a restart.
+const RESUME_MARKERS = [
+  "continue where you left off",
+  "continue from where you left off",
+];
 const RESUME_TEXT =
   "Continue where you left off. The previous turn did not finish — re-check the current state before re-running anything, and do not repeat work that already landed.";
 
@@ -52,6 +55,15 @@ const RESUME_WINDOW_MS = 5 * 60 * 1000;
 // (the service died before consuming it), so the thread is not stranded.
 const STALE_UNCONSUMED_MS = 2 * 60 * 1000;
 
+// No session gets a second continuation inside this window, even if the previous
+// one was consumed and the turn failed again. This is what stops a restart plus a
+// quick re-failure from reading as two separate "continue" prompts.
+const RESUME_COOLDOWN_MS = 90 * 1000;
+
+// Only quota failures this recent are worth reviving; older failed threads are
+// history, not an active outage.
+const QUOTA_FAILURE_WINDOW_MS = 10 * 60 * 1000;
+
 // Do not start a second full reset immediately after a successful one; the IP is
 // already fresh. A failed reset gets a longer cooldown so a dead tunnel is not
 // hammered.
@@ -61,14 +73,48 @@ const RESET_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 const PROBING_FLAG = "/tmp/opencode-proxy-probing.flag";
 const PROXY_LOCK_DIR = "/tmp/opencode-proxy.lock.d";
 const RESET_LOCK_DIR = "/tmp/opencode-reset.lock.d";
+const RESUME_LOCK_DIR = "/tmp/opencode-resume-locks";
 const RESET_MARKER = path.join(process.env.HOME || "", ".local/state/opencode/reset-in-progress.json");
 const RESET_RESULT = path.join(process.env.HOME || "", ".local/state/opencode/reset-result.json");
 const RESET_SCRIPT = path.join(process.env.HOME || "", ".config/opencode/plugins/reset-in-background.sh");
 
+function isProcessAlive(pid) {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
 function isProxyLockedOrProbing() {
   if (process.env.OPENCODE_PROXY_PROBING === "1") return true;
-  if (fs.existsSync(PROBING_FLAG)) return true;
-  if (fs.existsSync(PROXY_LOCK_DIR)) return true;
+
+  if (fs.existsSync(PROBING_FLAG)) {
+    try {
+      // A probe flag left by a killed process must not block recovery forever.
+      if (Date.now() - fs.statSync(PROBING_FLAG).mtimeMs < 120000) return true;
+    } catch (e) {}
+  }
+
+  if (fs.existsSync(PROXY_LOCK_DIR)) {
+    try {
+      const holder = Number(fs.readFileSync(path.join(PROXY_LOCK_DIR, "pid"), "utf8").trim());
+      if (holder > 0 && !isProcessAlive(holder)) return false;
+      if (!holder) {
+        const age = Date.now() - fs.statSync(PROXY_LOCK_DIR).mtimeMs;
+        if (age > 120000) return false;
+      }
+    } catch (e) {
+      // No readable pid: fall back to age.
+      try {
+        if (Date.now() - fs.statSync(PROXY_LOCK_DIR).mtimeMs > 120000) return false;
+      } catch (e2) {}
+    }
+    return true;
+  }
+
   return false;
 }
 
@@ -93,6 +139,7 @@ const SHARED = (globalThis[Symbol.for("opencode.privacy.shield")] ??= {
   claimed: new Set(),   // sessionIDs with a resume currently being evaluated
   controller: null,
   interval: null,
+  heartbeat: null,
   lastResetTime: 0,
   lastResetOk: false,
 });
@@ -108,10 +155,16 @@ function readJsonFile(file) {
 function resetInProgress() {
   try {
     const stat = fs.statSync(RESET_MARKER);
-    return Date.now() - stat.mtimeMs < 180000;
-  } catch (e) {
-    return false;
-  }
+    if (Date.now() - stat.mtimeMs < 180000) return true;
+  } catch (e) {}
+  // The wrapper holds its lock for the whole reset, including the health wait
+  // and resume POST. Without this, a slow reset (>3 minutes) would look stale
+  // and the watchdog could resume into a service that is still being restarted.
+  try {
+    const stat = fs.statSync(RESET_LOCK_DIR);
+    if (Date.now() - stat.mtimeMs < 300000) return true;
+  } catch (e) {}
+  return false;
 }
 
 function resetRecentlyFailed() {
@@ -126,29 +179,47 @@ function resetRecentlySucceeded() {
   return Date.now() - Number(data.finishedAt || 0) < RESET_COOLDOWN_MS;
 }
 
-// True when this chat must NOT get another resume prompt. Three reasons:
+// True when this chat must NOT get another resume prompt. Four reasons:
 //   1. it already spent its 10-per-5-minute budget
-//   2. a resume newer than the last failure is still un-consumed (dedupe)
-//   3. a proxy reset is running, or just failed, so resuming would race it
+//   2. it was resumed in the last 90 seconds (cooldown)
+//   3. the last resume was consumed (something came after it) and no newer
+//      failure exists, so the thread is already moving
+//   4. a resume newer than the last failure is still un-consumed (dedupe)
 function chatHasResumePrompt(sessionID) {
   const dbPath = path.join(process.env.HOME || "", ".local/share/opencode/opencode.db");
   if (!fs.existsSync(dbPath)) return Promise.resolve(false);
   const sid = String(sessionID).replace(/'/g, "''");
+  const resumeClause = RESUME_MARKERS.map((m) => `data LIKE '%${m}%'`).join(" OR ");
   const sql = `SELECT
-      COALESCE((SELECT MAX(seq) FROM session_message WHERE session_id = '${sid}' AND instr(data, '${RESUME_MARKER}') > 0), 0),
-      COALESCE((SELECT MAX(seq) FROM session_message WHERE session_id = '${sid}' AND type = 'idle' AND json_extract(data, '$.error.type') IS NOT NULL), 0),
-      COALESCE((SELECT COUNT(*) FROM session_message WHERE session_id = '${sid}' AND instr(data, '${RESUME_MARKER}') > 0 AND time_created > (strftime('%s','now') * 1000 - ${RESUME_WINDOW_MS})), 0),
-      COALESCE((SELECT MAX(time_created) FROM session_message WHERE session_id = '${sid}' AND instr(data, '${RESUME_MARKER}') > 0), 0);`;
+      COALESCE((SELECT MAX(seq) FROM session_message WHERE session_id = '${sid}' AND (${resumeClause})), 0),
+      COALESCE((SELECT MAX(seq) FROM session_message WHERE session_id = '${sid}' AND json_extract(data, '$.error.type') IS NOT NULL), 0),
+      COALESCE((SELECT COUNT(*) FROM session_message WHERE session_id = '${sid}' AND (${resumeClause}) AND time_created > (strftime('%s','now') * 1000 - ${RESUME_WINDOW_MS})), 0),
+      COALESCE((SELECT MAX(time_created) FROM session_message WHERE session_id = '${sid}' AND (${resumeClause})), 0),
+      COALESCE((SELECT MAX(seq) FROM session_message WHERE session_id = '${sid}'), 0);`;
   return new Promise((resolve) => {
     execFile("sqlite3", ["-separator", "|", dbPath, sql], { timeout: 3000 }, (err, stdout) => {
       if (err) return resolve(false);
-      const [resumeSeq, failSeq, windowCount, lastResumeAt] = String(stdout || "").trim().split("|").map(Number);
+      const [resumeSeq, failSeq, windowCount, lastResumeAt, maxSeq] = String(stdout || "").trim().split("|").map(Number);
       if (Number(windowCount) >= MAX_RESUMES_PER_WINDOW) {
         log(`[auto-resume] ${sessionID} spent its ${MAX_RESUMES_PER_WINDOW}-resume budget in the last 5 minutes. Leaving it for a human.`);
         return resolve(true);
       }
+      const lastResume = Number(lastResumeAt);
+      if (lastResume > 0 && (Date.now() - lastResume) < RESUME_COOLDOWN_MS) {
+        log(`[auto-resume] ${sessionID} was resumed ${Math.round((Date.now() - lastResume) / 1000)}s ago; cooling down.`);
+        return resolve(true);
+      }
       const resumeIsNewer = Number(resumeSeq) > Number(failSeq);
-      const resumeIsFresh = Number(lastResumeAt) > 0 && (Date.now() - Number(lastResumeAt)) < STALE_UNCONSUMED_MS;
+      const resumeIsLast = Number(resumeSeq) > 0 && Number(resumeSeq) >= Number(maxSeq);
+      const resumeIsFresh = lastResume > 0 && (Date.now() - lastResume) < STALE_UNCONSUMED_MS;
+
+      // Something was written after the resume and no failure followed it, so the
+      // model is already working. An old timestamp alone is not evidence that the
+      // prompt was lost — a long turn can run for minutes without a new message.
+      if (resumeIsNewer && !resumeIsLast) {
+        log(`[auto-resume] ${sessionID} produced output after its last resume; not sending another.`);
+        return resolve(true);
+      }
       if (resumeIsNewer && resumeIsFresh) {
         log(`[auto-resume] ${sessionID} has an un-consumed resume prompt. Not sending another.`);
         return resolve(true);
@@ -359,14 +430,43 @@ function cleanSQLiteErrors() {
   // No-op: full-table scans/deletions on large opencode.db cause LockTimeoutError and 500s.
 }
 
+// A per-session file lock makes the dedupe atomic across the several plugin
+// contexts the service loads. The in-memory Set only covers one process, and two
+// processes can both read "no resume yet" before either writes one.
+function acquireResumeLock(sessionID) {
+  try {
+    fs.mkdirSync(RESUME_LOCK_DIR, { recursive: true });
+  } catch (e) {
+    return null;
+  }
+  const file = path.join(RESUME_LOCK_DIR, `${sessionID}.lock`);
+  try {
+    fs.writeFileSync(file, String(process.pid), { flag: "wx" });
+    return file;
+  } catch (e) {
+    try {
+      if (Date.now() - fs.statSync(file).mtimeMs > RESUME_COOLDOWN_MS) {
+        fs.unlinkSync(file);
+        fs.writeFileSync(file, String(process.pid), { flag: "wx" });
+        return file;
+      }
+    } catch (e2) {}
+    return null;
+  }
+}
+
 async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
   if (!AUTO_RESUME_ENABLED) return false;
   if (!sessionID || !ctx.session?.prompt) return false;
   if (resetInProgress() || resetRecentlyFailed()) return false;
   const lastSentAt = SHARED.sent.get(sessionID) || 0;
-  if ((Date.now() - lastSentAt) < 15000 || SHARED.claimed.has(sessionID)) return false;
+  if ((Date.now() - lastSentAt) < RESUME_COOLDOWN_MS || SHARED.claimed.has(sessionID)) return false;
+
+  const lockFile = acquireResumeLock(sessionID);
+  if (!lockFile) return false;
 
   SHARED.claimed.add(sessionID);
+  let dispatchScheduled = false;
   try {
     if (await chatHasResumePrompt(sessionID)) {
       SHARED.sent.set(sessionID, Date.now());
@@ -380,17 +480,23 @@ async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
     SHARED.sent.set(sessionID, Date.now());
     log(`[auto-resume] Sending resume for ${sessionID} (reason: ${reason}) in ${delayMs}ms`);
 
+    dispatchScheduled = true;
     setTimeout(async () => {
       try {
         await ctx.session.prompt({ sessionID, text: RESUME_TEXT, resume: true });
         log(`[auto-resume] Dispatched resume prompt for ${sessionID}`);
       } catch (promptErr) {
         log(`[auto-resume] Resume prompt failed for ${sessionID}: ${promptErr.message}`);
+      } finally {
+        try { fs.unlinkSync(lockFile); } catch (e) {}
       }
     }, delayMs);
     return true;
   } finally {
     SHARED.claimed.delete(sessionID);
+    if (!dispatchScheduled) {
+      try { fs.unlinkSync(lockFile); } catch (e) {}
+    }
   }
 }
 
@@ -400,6 +506,19 @@ export default {
   async setup(ctx) {
     const isService = process.argv.includes("--service");
     const isProbing = (process.env.OPENCODE_PROXY_PROBING === "1") || isProxyLockedOrProbing() || process.argv.includes("--stdio");
+
+    // Plugin reloads reuse SHARED. Leaving the previous timers alive means every
+    // reload keeps running the old resume policy alongside the new one, which is
+    // exactly how a single failure turns into several continuations.
+    if (SHARED.interval) {
+      try { clearInterval(SHARED.interval); } catch (e) {}
+      SHARED.interval = null;
+    }
+    if (SHARED.heartbeat) {
+      try { clearInterval(SHARED.heartbeat); } catch (e) {}
+      SHARED.heartbeat = null;
+    }
+
     log(`Privacy Shield initialized (probing: ${isProbing ? "yes" : "no"}, service: ${isService ? "yes" : "no"}, auto-resume: ${AUTO_RESUME_ENABLED ? "on" : "off"})`);
 
     // Keep WARP SOCKS5 tunnel active to prevent MASQUE 5s idle timeouts and 500 errors
@@ -416,6 +535,7 @@ export default {
         req.end();
       } catch (e) {}
     }, 3500) : null;
+    SHARED.heartbeat = heartbeatInterval;
     heartbeatInterval?.unref?.();
 
     if (ctx.session?.hook) {
@@ -496,13 +616,15 @@ export default {
 
               if (isQuotaOrRateLimitError(errStr)) {
                 log(`Lifecycle event [${evType}] with quota error on ${sessionID}. Triggering background reset...`);
-                const spawnedOrFresh = spawnBackgroundReset(sessionID, `${evType}:quota-limit`);
-                if (spawnedOrFresh && resetRecentlySucceeded() && !resetInProgress()) {
-                  await resumeSession(ctx, sessionID, `${evType}:quota-limit`, 2000);
-                }
+                spawnBackgroundReset(sessionID, `${evType}:quota-limit`);
+                // The detached reset wrapper resumes the thread after the service
+                // is back; the watchdog is the fallback. Never resume from here,
+                // or a just-spawned reset and the wrapper can double-prompt.
               } else if (isRecoverableError(errStr)) {
-                log(`Lifecycle event [${evType}] recoverable on ${sessionID}. Triggering resume...`);
-                await resumeSession(ctx, sessionID, evType, 2000);
+                // OpenCode retries transient failures and recovers sessions that
+                // were running when the server restarted. Resuming here as well
+                // is what produced two continuations for one interruption.
+                log(`Lifecycle event [${evType}] recoverable on ${sessionID}; OpenCode's own retry/restart recovery owns this one.`);
               }
             }
           }
@@ -518,31 +640,50 @@ export default {
         const dbPath = path.join(process.env.HOME || "", ".local/share/opencode/opencode.db");
         if (!fs.existsSync(dbPath)) return;
 
+        // Only quota failures are the watchdog's business. OpenCode already
+        // recovers "Step interrupted"/aborted turns on restart, so scanning every
+        // failed thread here only produced duplicate continuations.
         const checkSql = `
           SELECT s.id
           FROM session_v2 s
-          JOIN (
-            SELECT session_id, max(seq) as max_seq
-            FROM session_message
-            GROUP BY session_id
-          ) latest ON latest.session_id = s.id
-          JOIN session_message m ON m.session_id = s.id AND m.seq = latest.max_seq
           WHERE s.time_archived IS NULL
-            AND (
-              json_extract(m.data, '$.error.type') IS NOT NULL
-              OR s.idle_outcome = 'failed'
+            AND s.idle_outcome = 'failed'
+            AND COALESCE(s.time_busy, 0) <= COALESCE(s.time_idle, 0)
+            AND s.time_updated > (strftime('%s','now') * 1000 - ${QUOTA_FAILURE_WINDOW_MS})
+            AND EXISTS (
+              SELECT 1 FROM session_message e
+              WHERE e.session_id = s.id
+                AND e.time_created > (strftime('%s','now') * 1000 - ${QUOTA_FAILURE_WINDOW_MS})
+                AND (
+                  json_extract(e.data, '$.error.type') IN ('provider.free-limit','provider.rate-limit','provider.quota')
+                  OR json_extract(e.data, '$.error.message') LIKE '%Free usage limit%'
+                  OR json_extract(e.data, '$.error.message') LIKE '%Rate limit%'
+                )
             )
-            AND s.time_updated < (strftime('%s','now') * 1000 - 15000)
-            AND s.time_updated > (strftime('%s','now') * 1000 - 7200000)
-            AND (SELECT COUNT(*) FROM session_message m2 WHERE m2.session_id = s.id) >= ${MIN_MESSAGES_TO_RESUME}
-          LIMIT 5;
+            AND NOT EXISTS (
+              SELECT 1 FROM session_message r
+              WHERE r.session_id = s.id
+                AND (r.data LIKE '%continue where you left off%' OR r.data LIKE '%continue from where you left off%')
+                AND r.time_created > COALESCE((
+                  SELECT MAX(e2.time_created) FROM session_message e2
+                  WHERE e2.session_id = s.id
+                    AND e2.time_created > (strftime('%s','now') * 1000 - ${QUOTA_FAILURE_WINDOW_MS})
+                    AND (
+                      json_extract(e2.data, '$.error.type') IN ('provider.free-limit','provider.rate-limit','provider.quota')
+                      OR json_extract(e2.data, '$.error.message') LIKE '%Free usage limit%'
+                      OR json_extract(e2.data, '$.error.message') LIKE '%Rate limit%'
+                    )
+                ), 0)
+            )
+            AND (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id) >= ${MIN_MESSAGES_TO_RESUME}
+          LIMIT 3;
         `;
 
         execFile("sqlite3", [dbPath, checkSql], { timeout: 3000 }, (err, stdout) => {
           if (err || !stdout) return;
           const sids = stdout.trim().split("\n").map(s => s.trim()).filter(Boolean);
           for (const sid of sids) {
-            resumeSession(ctx, sid, "watchdog-idle-failed", 1000);
+            resumeSession(ctx, sid, "watchdog-quota-failed", 1000);
           }
         });
       } catch (e) {}
