@@ -740,20 +740,25 @@ PY
 }
 
 restart_opencode_service() {
-    local old_pid new_pid
+    local old_pid new_pid restart_pid
     old_pid="$(service_pid)"
     rm -f "$PROBING_FLAG" 2>/dev/null || true
-    timeout 20 "$OPENCODE_BIN" service restart >/dev/null 2>&1 || true
+    "$OPENCODE_BIN" service restart >/dev/null 2>&1 &
+    restart_pid=$!
     local i
-    for i in {1..12}; do
+    for i in {1..40}; do
         new_pid="$(service_pid)"
         if service_is_healthy; then
             if [[ -z "$old_pid" || "$new_pid" != "$old_pid" ]] || ! kill -0 "$old_pid" 2>/dev/null; then
+                kill "$restart_pid" 2>/dev/null || true
+                wait "$restart_pid" 2>/dev/null || true
                 return 0
             fi
         fi
-        sleep 1
+        sleep 0.5
     done
+    kill "$restart_pid" 2>/dev/null || true
+    wait "$restart_pid" 2>/dev/null || true
     pkill -TERM -f "opencode serve --service" >/dev/null 2>&1 || true
     for i in {1..10}; do
         pgrep -f "opencode serve --service" >/dev/null 2>&1 || break
