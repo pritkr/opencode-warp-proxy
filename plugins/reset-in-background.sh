@@ -292,6 +292,7 @@ for sid in targets:
             log(f"[reset-bg] {sid} spent its 10-per-5-minute resume budget; leaving it for a human")
             continue
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
         f"{base_url}/api/session/{sid}/prompt",
         data=json.dumps({"text": resume_text, "resume": True}).encode("utf-8"),
@@ -302,7 +303,7 @@ for sid in targets:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with opener.open(req, timeout=15) as resp:
             log(f"[reset-bg] resumed thread {sid} after reset (http {resp.status})")
     except urllib.error.HTTPError as e:
         log(f"[reset-bg] resume POST for {sid} returned http {e.code}; watchdog will retry")

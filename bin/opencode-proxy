@@ -150,7 +150,9 @@ add_required_probe_model() {
 }
 
 if [[ -n "${OPENCODE_PROBE_MODELS:-}" ]]; then
-    for _m in ${OPENCODE_PROBE_MODELS//,/ }; do
+    IFS=',' read -r -a _probe_arr <<< "${OPENCODE_PROBE_MODELS}"
+    for _m in "${_probe_arr[@]}"; do
+        _m="${_m## }"; _m="${_m%% }"
         add_required_probe_model "$_m"
     done
 elif [[ -n "${OPENCODE_PROBE_MODEL:-}" ]]; then
@@ -1318,7 +1320,15 @@ for sid, title, outcome, time_busy, time_idle in rows:
             continue
 
         last_err_seq = conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) FROM session_message WHERE session_id = ? AND json_extract(data, '$.error.type') IS NOT NULL",
+            """
+            SELECT COALESCE(MAX(seq), 0) FROM session_message
+            WHERE session_id = ?
+              AND (
+                json_extract(data, '$.error.type') IS NOT NULL
+                OR json_extract(data, '$.error.message') LIKE '%Free usage limit%'
+                OR json_extract(data, '$.error.message') LIKE '%Rate limit%'
+              )
+            """,
             (sid,),
         ).fetchone()[0]
         last_resume_seq, last_resume_at = conn.execute(
@@ -1419,7 +1429,7 @@ rotate_from_lists() {
     acquire_lock 180
     echo "==> Fetching public proxy lists & probing ${sample_size} random proxies against opencode.ai..."
 
-    local probe_model="${OPENCODE_PROBE_MODEL:-${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}}"
+    local probe_model="${OPENCODE_PROBE_MODEL:-${REQUIRED_PROBE_MODELS[0]:-${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}}}"
     probe_model="${probe_model#opencode/}"
 
     local winner
