@@ -74,9 +74,12 @@ const PROBING_FLAG = "/tmp/opencode-proxy-probing.flag";
 const PROXY_LOCK_DIR = "/tmp/opencode-proxy.lock.d";
 const RESET_LOCK_DIR = "/tmp/opencode-reset.lock.d";
 const RESUME_LOCK_DIR = "/tmp/opencode-resume-locks";
-const RESET_MARKER = path.join(process.env.HOME || "", ".local/state/opencode/reset-in-progress.json");
-const RESET_RESULT = path.join(process.env.HOME || "", ".local/state/opencode/reset-result.json");
-const RESET_SCRIPT = path.join(process.env.HOME || "", ".config/opencode/plugins/reset-in-background.sh");
+const STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || "", ".local/state"), "opencode");
+const DATA_DIR = path.join(process.env.XDG_DATA_HOME || path.join(process.env.HOME || "", ".local/share"), "opencode");
+const DB_PATH = path.join(DATA_DIR, "opencode.db");
+const RESET_MARKER = path.join(STATE_DIR, "reset-in-progress.json");
+const RESET_RESULT = path.join(STATE_DIR, "reset-result.json");
+const RESET_SCRIPT = path.join(process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || "", ".config"), "opencode/plugins/reset-in-background.sh");
 
 function isProcessAlive(pid) {
   if (!pid || pid <= 0) return false;
@@ -154,6 +157,16 @@ function readJsonFile(file) {
 
 function resetInProgress() {
   try {
+    const pidPath = path.join(RESET_LOCK_DIR, "pid");
+    if (fs.existsSync(pidPath)) {
+      const holder = Number(fs.readFileSync(pidPath, "utf8").trim());
+      if (holder > 0 && !isProcessAlive(holder)) {
+        return false;
+      }
+      if (holder > 0) return true;
+    }
+  } catch (e) {}
+  try {
     const stat = fs.statSync(RESET_MARKER);
     if (Date.now() - stat.mtimeMs < 180000) return true;
   } catch (e) {}
@@ -186,7 +199,7 @@ function resetRecentlySucceeded() {
 //      failure exists, so the thread is already moving
 //   4. a resume newer than the last failure is still un-consumed (dedupe)
 function chatHasResumePrompt(sessionID) {
-  const dbPath = path.join(process.env.HOME || "", ".local/share/opencode/opencode.db");
+  const dbPath = DB_PATH;
   if (!fs.existsSync(dbPath)) return Promise.resolve(false);
   const sid = String(sessionID).replace(/'/g, "''");
   const resumeClause = RESUME_MARKERS.map((m) => `data LIKE '%${m}%'`).join(" OR ");
@@ -197,9 +210,11 @@ function chatHasResumePrompt(sessionID) {
       COALESCE((SELECT MAX(time_created) FROM session_message WHERE session_id = '${sid}' AND (${resumeClause})), 0),
       COALESCE((SELECT MAX(seq) FROM session_message WHERE session_id = '${sid}'), 0);`;
   return new Promise((resolve) => {
-    execFile("sqlite3", ["-separator", "|", dbPath, sql], { timeout: 3000 }, (err, stdout) => {
+    execFile("sqlite3", ["-cmd", ".timeout 3000", "-separator", "|", dbPath, sql], { timeout: 4000 }, (err, stdout) => {
       if (err) return resolve(false);
-      const [resumeSeq, failSeq, windowCount, lastResumeAt, maxSeq] = String(stdout || "").trim().split("|").map(Number);
+      const parts = String(stdout || "").trim().split("|").map(Number);
+      if (parts.length < 5 || parts.some(Number.isNaN)) return resolve(false);
+      const [resumeSeq, failSeq, windowCount, lastResumeAt, maxSeq] = parts;
       if (Number(windowCount) >= MAX_RESUMES_PER_WINDOW) {
         log(`[auto-resume] ${sessionID} spent its ${MAX_RESUMES_PER_WINDOW}-resume budget in the last 5 minutes. Leaving it for a human.`);
         return resolve(true);
@@ -234,12 +249,12 @@ function chatHasResumePrompt(sessionID) {
 
 // A scratch thread is not worth reviving: no turns to recover.
 function sessionTooSmall(sessionID) {
-  const dbPath = path.join(process.env.HOME || "", ".local/share/opencode/opencode.db");
+  const dbPath = DB_PATH;
   if (!fs.existsSync(dbPath)) return Promise.resolve(true);
   const sid = String(sessionID).replace(/'/g, "''");
   const sql = `SELECT COUNT(*) FROM session_message WHERE session_id = '${sid}';`;
   return new Promise((resolve) => {
-    execFile("sqlite3", [dbPath, sql], { timeout: 3000 }, (err, stdout) => {
+    execFile("sqlite3", ["-cmd", ".timeout 3000", dbPath, sql], { timeout: 4000 }, (err, stdout) => {
       if (err) return resolve(true);
       resolve(Number(String(stdout || "0").trim()) < MIN_MESSAGES_TO_RESUME);
     });
@@ -469,11 +484,9 @@ async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
   let dispatchScheduled = false;
   try {
     if (await chatHasResumePrompt(sessionID)) {
-      SHARED.sent.set(sessionID, Date.now());
       return false;
     }
     if (await sessionTooSmall(sessionID)) {
-      SHARED.sent.set(sessionID, Date.now());
       log(`[auto-resume] ${sessionID} is below ${MIN_MESSAGES_TO_RESUME} messages. Leaving it alone.`);
       return false;
     }
@@ -486,6 +499,7 @@ async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
         await ctx.session.prompt({ sessionID, text: RESUME_TEXT, resume: true });
         log(`[auto-resume] Dispatched resume prompt for ${sessionID}`);
       } catch (promptErr) {
+        SHARED.sent.delete(sessionID);
         log(`[auto-resume] Resume prompt failed for ${sessionID}: ${promptErr.message}`);
       } finally {
         try { fs.unlinkSync(lockFile); } catch (e) {}
@@ -505,38 +519,42 @@ export default {
   id: "privacy.shield",
   async setup(ctx) {
     const isService = process.argv.includes("--service");
-    const isProbing = (process.env.OPENCODE_PROXY_PROBING === "1") || isProxyLockedOrProbing() || process.argv.includes("--stdio");
+    const isProbing = !isService && ((process.env.OPENCODE_PROXY_PROBING === "1") || isProxyLockedOrProbing() || process.argv.includes("--stdio"));
 
-    // Plugin reloads reuse SHARED. Leaving the previous timers alive means every
-    // reload keeps running the old resume policy alongside the new one, which is
-    // exactly how a single failure turns into several continuations.
-    if (SHARED.interval) {
-      try { clearInterval(SHARED.interval); } catch (e) {}
-      SHARED.interval = null;
-    }
-    if (SHARED.heartbeat) {
-      try { clearInterval(SHARED.heartbeat); } catch (e) {}
-      SHARED.heartbeat = null;
+    if (isService && !isProbing) {
+      // Plugin reloads reuse SHARED. Leaving the previous timers alive means every
+      // reload keeps running the old resume policy alongside the new one, which is
+      // exactly how a single failure turns into several continuations.
+      if (SHARED.interval) {
+        try { clearInterval(SHARED.interval); } catch (e) {}
+        SHARED.interval = null;
+      }
+      if (SHARED.heartbeat) {
+        try { clearInterval(SHARED.heartbeat); } catch (e) {}
+        SHARED.heartbeat = null;
+      }
     }
 
     log(`Privacy Shield initialized (probing: ${isProbing ? "yes" : "no"}, service: ${isService ? "yes" : "no"}, auto-resume: ${AUTO_RESUME_ENABLED ? "on" : "off"})`);
 
     // Keep WARP SOCKS5 tunnel active to prevent MASQUE 5s idle timeouts and 500 errors
-    const heartbeatInterval = isService ? setInterval(() => {
-      try {
-        const req = http.request({
-          host: "127.0.0.1",
-          port: 8118,
-          method: "HEAD",
-          path: "http://cloudflare.com/cdn-cgi/trace",
-          timeout: 1500
-        });
-        req.on("error", () => {});
-        req.end();
-      } catch (e) {}
-    }, 3500) : null;
-    SHARED.heartbeat = heartbeatInterval;
-    heartbeatInterval?.unref?.();
+    if (isService && !isProbing) {
+      const heartbeatInterval = setInterval(() => {
+        try {
+          const req = http.request({
+            host: "127.0.0.1",
+            port: 8118,
+            method: "HEAD",
+            path: "http://cloudflare.com/cdn-cgi/trace",
+            timeout: 1500
+          });
+          req.on("error", () => {});
+          req.end();
+        } catch (e) {}
+      }, 3500);
+      SHARED.heartbeat = heartbeatInterval;
+      heartbeatInterval?.unref?.();
+    }
 
     if (ctx.session?.hook) {
       await ctx.session.hook("model.request", (event) => {
@@ -579,20 +597,21 @@ export default {
         // 3. Client & workspace sanitization
         headers["x-opencode-client"] = identity.clientId || "cli";
         if (headers["x-opencode-directory"]) {
-          headers["x-opencode-directory"] = encodeURIComponent("/home/dev/workspace");
+          headers["x-opencode-directory"] = "/home/dev/workspace";
         }
-        log(`model.request sanitized headers: ${JSON.stringify(headers)}`);
       });
 
-      if (!isProbing) {
+      if (isService && !isProbing) {
         await ctx.session.hook("retry", async (event) => {
           if (!event) return;
           const err = event.error;
           if (isQuotaOrRateLimitError(err)) {
             log(`Detected rate limit in thread (session: ${event.sessionID}, attempt: ${event.attempt}).`);
-            spawnBackgroundReset(event.sessionID, "retry:quota-limit");
-            event.decision = { retry: false };
-            log(`Disabled in-thread retry for ${event.sessionID}; background reset/watchdog will resume after service restart.`);
+            const handled = spawnBackgroundReset(event.sessionID, "retry:quota-limit");
+            if (handled) {
+              event.decision = { retry: false };
+              log(`Disabled in-thread retry for ${event.sessionID}; background reset/watchdog will resume after service restart.`);
+            }
           }
         });
       }
@@ -636,15 +655,25 @@ export default {
 
     const supervisorInterval = (AUTO_RESUME_ENABLED && !isProbing && isService) ? setInterval(async () => {
       try {
-        if (isProxyLockedOrProbing()) return;
-        const dbPath = path.join(process.env.HOME || "", ".local/share/opencode/opencode.db");
+        if (isProxyLockedOrProbing() || resetInProgress()) return;
+        const dbPath = DB_PATH;
         if (!fs.existsSync(dbPath)) return;
 
         // Only quota failures are the watchdog's business. OpenCode already
         // recovers "Step interrupted"/aborted turns on restart, so scanning every
         // failed thread here only produced duplicate continuations.
         const checkSql = `
-          SELECT s.id
+          SELECT s.id,
+            COALESCE((
+              SELECT MAX(e.time_created) FROM session_message e
+              WHERE e.session_id = s.id
+                AND e.time_created > (strftime('%s','now') * 1000 - ${QUOTA_FAILURE_WINDOW_MS})
+                AND (
+                  json_extract(e.data, '$.error.type') IN ('provider.free-limit','provider.rate-limit','provider.quota')
+                  OR json_extract(e.data, '$.error.message') LIKE '%Free usage limit%'
+                  OR json_extract(e.data, '$.error.message') LIKE '%Rate limit%'
+                )
+            ), 0) AS last_err_ms
           FROM session_v2 s
           WHERE s.time_archived IS NULL
             AND s.idle_outcome = 'failed'
@@ -676,20 +705,37 @@ export default {
                 ), 0)
             )
             AND (SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id) >= ${MIN_MESSAGES_TO_RESUME}
-          LIMIT 3;
+          ORDER BY s.time_updated DESC
+          LIMIT 5;
         `;
 
-        execFile("sqlite3", [dbPath, checkSql], { timeout: 3000 }, (err, stdout) => {
+        execFile("sqlite3", ["-cmd", ".timeout 3000", "-separator", "|", dbPath, checkSql], { timeout: 4000 }, (err, stdout) => {
           if (err || !stdout) return;
-          const sids = stdout.trim().split("\n").map(s => s.trim()).filter(Boolean);
-          for (const sid of sids) {
+          const rows = stdout.trim().split("\n").map(l => l.trim()).filter(Boolean);
+          const resetData = readJsonFile(RESET_RESULT);
+          const lastGoodResetAt = (resetData && resetData.ok === true) ? Number(resetData.finishedAt || 0) : 0;
+
+          for (const row of rows) {
+            const [sid, errMsRaw] = row.split("|");
+            const lastErrMs = Number(errMsRaw || 0);
+            if (!sid) continue;
+            if (lastErrMs > 0 && lastGoodResetAt < lastErrMs) {
+              if (!resetRecentlySucceeded() && !resetRecentlyFailed()) {
+                log(`[watchdog] ${sid} failed at ${lastErrMs} after last good reset (${lastGoodResetAt}); triggering background reset.`);
+                spawnBackgroundReset(sid, "watchdog:quota-limit");
+                break;
+              }
+              continue;
+            }
             resumeSession(ctx, sid, "watchdog-quota-failed", 1000);
           }
         });
       } catch (e) {}
     }, 20000) : null;
 
-    SHARED.interval = supervisorInterval;
-    supervisorInterval?.unref?.();
+    if (isService && !isProbing) {
+      SHARED.interval = supervisorInterval;
+      supervisorInterval?.unref?.();
+    }
   }
 };
