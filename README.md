@@ -32,6 +32,10 @@ curl -fsSL https://raw.githubusercontent.com/pritkr/opencode-warp-proxy/main/ins
 > [!TIP]
 > This command auto-detects your OS, installs/configures Privoxy, deploys the `opencode-proxy` CLI to `~/.local/bin`, installs the privacy shield plugin, and performs an initial IP rotation & reset.
 
+### Windows fleet
+
+For Windows desktops and servers, use the unattended bundle in [`windows/`](windows/README.md). It installs the same proxy stack with Task Scheduler supervisors, a SYSTEM watchdog, optional OpenSSH, and Cloudflare Tunnel access, with no UAC prompts after the first setup.
+
 ---
 
 ## 📋 Table of Contents

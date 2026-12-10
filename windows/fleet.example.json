@@ -1,0 +1,16 @@
+{
+  "MachineName": "desktop-1",
+  "OpenCodePort": 4096,
+  "OpenCodeHostname": "127.0.0.1",
+  "OpenCodeUser": "DESKTOP-EXAMPLE\\ashut",
+  "OpenCodeHome": "C:\\Users\\ashut",
+  "EnableSsh": true,
+  "SshListenAddress": "127.0.0.1",
+  "SshAuthorizedKeysFile": "",
+  "EnableTunnel": false,
+  "TunnelHostname": "",
+  "SshHostname": "",
+  "TunnelTokenFile": "",
+  "WatchdogIntervalSeconds": 60,
+  "LogMaxBytes": 5242880
+}

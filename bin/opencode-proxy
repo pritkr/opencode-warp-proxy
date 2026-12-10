@@ -12,13 +12,34 @@
 
 set -e
 
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:$PATH"
+
 WARP_PORT=40000
 PRIVOXY_PORT=8118
 PRIVOXY_ADDR="127.0.0.1:${PRIVOXY_PORT}"
 PRIVOXY_URL="http://${PRIVOXY_ADDR}"
 OS_TYPE="$(uname -s)"
+IS_WINDOWS=0
+case "$OS_TYPE" in
+    MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+if [[ "$IS_WINDOWS" == "1" ]]; then
+    # Git Bash: native Windows tools live outside the MSYS PATH.
+    export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/c/Program Files/Cloudflare/Cloudflare WARP:/c/Program Files (x86)/Privoxy:/c/Program Files/Privoxy:$PATH"
+fi
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 PRIVOXY_CONF="${CONFIG_DIR}/privoxy.conf"
+
+# Native Windows Python must be used: the WindowsApps python3.exe is a Store stub.
+PYTHON_BIN=""
+if [[ "$IS_WINDOWS" == "1" ]]; then
+    for _py in "$HOME"/AppData/Local/Programs/Python/Python*/python.exe; do
+        if [[ -x "$_py" ]]; then PYTHON_BIN="$_py"; break; fi
+    done
+fi
+if [[ -n "$PYTHON_BIN" ]]; then
+    python3() { "$PYTHON_BIN" "$@"; }
+fi
 
 # ------------------------------------------------------------------------------
 # Discovery & Port Probing
@@ -44,18 +65,36 @@ find_bin() {
 WARP_CLI="$(find_bin warp-cli \
     /usr/local/bin/warp-cli \
     /opt/homebrew/bin/warp-cli \
-    "/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli" 2>/dev/null || true)"
+    "/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli" \
+    "/c/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe" \
+    "/c/Program Files/Cloudflare/Cloudflare WARP/warp-cli" 2>/dev/null || true)"
 PRIVOXY_BIN="$(find_bin privoxy \
     /opt/homebrew/sbin/privoxy \
     /usr/local/sbin/privoxy \
-    /usr/sbin/privoxy 2>/dev/null || true)"
+    /usr/sbin/privoxy \
+    "/c/Program Files (x86)/Privoxy/privoxy.exe" \
+    "/c/Program Files/Privoxy/privoxy.exe" 2>/dev/null || true)"
+SINGBOX_BIN="$(find_bin sing-box \
+    /opt/homebrew/bin/sing-box \
+    /usr/local/bin/sing-box 2>/dev/null || true)"
 BREW_BIN="$(find_bin brew /opt/homebrew/bin/brew /usr/local/bin/brew 2>/dev/null || true)"
+# Bun ships with the Windows bundle and is the JSON/sqlite runtime there, so the
+# proxy never needs Python or jq on a stock Windows box.
+BUN_BIN="$(find_bin bun \
+    "$HOME/.bun/bin/bun.exe" \
+    "$HOME/.bun/bin/bun" \
+    "/c/Program Files/Bun/bun.exe" \
+    "${LOCALAPPDATA:-$HOME/AppData/Local}/Microsoft/WinGet/Links/bun.exe" 2>/dev/null || true)"
 
 find_opencode() {
     if command -v opencode >/dev/null 2>&1; then
         command -v opencode
+    elif [[ -x "$HOME/.opencode/bin/opencode.exe" ]]; then
+        echo "$HOME/.opencode/bin/opencode.exe"
     elif [[ -x "$HOME/.opencode/bin/opencode" ]]; then
         echo "$HOME/.opencode/bin/opencode"
+    elif [[ -x "${LOCALAPPDATA:-$HOME/AppData/Local}/Microsoft/WinGet/Links/opencode.exe" ]]; then
+        echo "${LOCALAPPDATA:-$HOME/AppData/Local}/Microsoft/WinGet/Links/opencode.exe"
     elif [[ -x "$HOME/.local/bin/opencode" ]]; then
         echo "$HOME/.local/bin/opencode"
     elif [[ -x "/usr/local/bin/opencode" ]]; then
@@ -68,8 +107,290 @@ find_opencode() {
 }
 OPENCODE_BIN="$(find_opencode)"
 
+SERVICE_CONFIG="${CONFIG_DIR}/service.json"
+
+# Free-tier quota is enforced per model as well as per egress IP. Probing one
+# hardcoded model made every rotated IP look exhausted when that model's bucket
+# was empty, even though other free models still worked on the same IP.
+configured_model() {
+    local f model
+    for f in \
+        "${CONFIG_DIR}/opencode.json" \
+        "${CONFIG_DIR}/opencode.jsonc" \
+        "${HOME}/.opencode/opencode.json" \
+        "${HOME}/.opencode/opencode.jsonc"; do
+        [[ -f "$f" ]] || continue
+        if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+            model=$("$BUN_BIN" -e '
+const fs = require("fs");
+try {
+  const text = fs.readFileSync(process.argv[1], "utf8");
+  const m = text.match(/"model"\s*:\s*"(opencode\/[^"]+)"/);
+  if (m) console.log(m[1]);
+} catch (e) {}
+' "$f" 2>/dev/null) || true
+        else
+            model=$(python3 - "$f" 2>/dev/null <<'PY'
+import re, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except Exception:
+    sys.exit(0)
+m = re.search(r'"model"\s*:\s*"(opencode/[^"]+)"', text)
+if m:
+    print(m.group(1))
+PY
+) || true
+        fi
+        if [[ -n "$model" ]]; then
+            echo "$model"
+            return 0
+        fi
+    done
+    local state_model="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/model.json"
+    if [[ -f "$state_model" ]]; then
+        if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+            model=$("$BUN_BIN" -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const r = d.recent || [];
+  if (r.length && r[0] && r[0].providerID === "opencode" && r[0].modelID) {
+    console.log(r[0].providerID + "/" + r[0].modelID);
+  }
+} catch (e) {}
+' "$state_model" 2>/dev/null) || true
+        else
+            model=$(python3 - "$state_model" 2>/dev/null <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    r = (d.get("recent") or [])
+    if r and isinstance(r[0], dict):
+        pid, mid = r[0].get("providerID", ""), r[0].get("modelID", "")
+        if pid == "opencode" and mid:
+            print(f"{pid}/{mid}")
+except Exception:
+    pass
+PY
+) || true
+        fi
+        if [[ -n "$model" ]]; then
+            echo "$model"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+PROBE_MODELS=()
+REQUIRED_PROBE_MODELS=()
+add_probe_model() {
+    local m
+    for m in "${PROBE_MODELS[@]}"; do
+        if [[ "$m" == "$1" ]]; then
+            return 0
+        fi
+    done
+    PROBE_MODELS+=("$1")
+}
+add_required_probe_model() {
+    local m="$1"
+    [[ -n "$m" ]] || return 0
+    local existing
+    for existing in "${REQUIRED_PROBE_MODELS[@]}"; do
+        if [[ "$existing" == "$m" ]]; then
+            return 0
+        fi
+    done
+    REQUIRED_PROBE_MODELS+=("$m")
+    add_probe_model "$m"
+}
+
+if [[ -n "${OPENCODE_PROBE_MODELS:-}" ]]; then
+    IFS=',' read -r -a _probe_arr <<< "${OPENCODE_PROBE_MODELS}"
+    for _m in "${_probe_arr[@]}"; do
+        _m="${_m## }"; _m="${_m%% }"
+        add_required_probe_model "$_m"
+    done
+elif [[ -n "${OPENCODE_PROBE_MODEL:-}" ]]; then
+    add_required_probe_model "$OPENCODE_PROBE_MODEL"
+else
+    CONFIGURED_MODEL="$(configured_model || true)"
+    if [[ -n "$CONFIGURED_MODEL" ]]; then
+        add_required_probe_model "$CONFIGURED_MODEL"
+    fi
+    add_probe_model "opencode/deepseek-v4.1-flash-free"
+    add_probe_model "opencode/flint-40b-free"
+    add_probe_model "opencode/beam-free"
+    add_probe_model "opencode/hy4-flash-free"
+    add_probe_model "opencode/nemotron-3.5-lightning-free"
+fi
+
+LAST_PROBE_MODEL=""
+
+# `opencode service set env` / `unset env` stop and restart the running service.
+# Every restart makes OpenCode inject a "server restarted, continue" prompt into
+# each live thread, so a reset that touches six env values used to cause six
+# restarts and six continuations. Write the persisted config directly instead and
+# let the single restart at the end of the operation apply it.
+service_env_differs() {
+    [[ -f "$SERVICE_CONFIG" ]] || return 1
+    if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+        "$BUN_BIN" -e '
+const fs = require("fs");
+const [file, proxy] = [process.argv[1], process.argv[2]];
+const want = {
+  HTTPS_PROXY: proxy, HTTP_PROXY: proxy, ALL_PROXY: proxy,
+  NO_PROXY: "localhost,127.0.0.1,100.64.0.0/10,.ts.net"
+};
+let d;
+try { d = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { process.exit(1); }
+const env = d.env || {};
+let diff = 0;
+for (const [k, v] of Object.entries(want)) {
+  if ((env[k] || "") !== v) diff++;
+}
+if (env.DO_NOT_TRACK != null) diff++;
+if (env.OTEL_SDK_DISABLED != null) diff++;
+process.exit(diff > 0 ? 0 : 1);
+' "$SERVICE_CONFIG" "$PRIVOXY_URL" >/dev/null 2>&1
+        return $?
+    fi
+    local count
+    count=$(jq -r --arg p "$PRIVOXY_URL" '
+        .env as $e
+        | (if ($e.HTTPS_PROXY // "") == $p then 0 else 1 end)
+        + (if ($e.HTTP_PROXY // "") == $p then 0 else 1 end)
+        + (if ($e.ALL_PROXY // "") == $p then 0 else 1 end)
+        + (if ($e.NO_PROXY // "") == "localhost,127.0.0.1,100.64.0.0/10,.ts.net" then 0 else 1 end)
+        + (if $e.DO_NOT_TRACK == null then 0 else 1 end)
+        + (if $e.OTEL_SDK_DISABLED == null then 0 else 1 end)
+    ' "$SERVICE_CONFIG" 2>/dev/null) || return 1
+    [[ "${count:-0}" -gt 0 ]]
+}
+
+sync_service_env() {
+    if [[ ! -f "$SERVICE_CONFIG" ]]; then
+        "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
+        return 0
+    fi
+    service_env_differs || return 0
+    local tmp="${SERVICE_CONFIG}.tmp.$$"
+    if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+        if "$BUN_BIN" -e '
+const fs = require("fs");
+const [file, tmp, proxy] = [process.argv[1], process.argv[2], process.argv[3]];
+let d;
+try { d = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { process.exit(1); }
+d.env = Object.assign({}, d.env || {}, {
+  HTTPS_PROXY: proxy, HTTP_PROXY: proxy, ALL_PROXY: proxy,
+  NO_PROXY: "localhost,127.0.0.1,100.64.0.0/10,.ts.net"
+});
+delete d.env.DO_NOT_TRACK;
+delete d.env.OTEL_SDK_DISABLED;
+fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + "\n", { mode: 384 });
+' "$SERVICE_CONFIG" "$tmp" "$PRIVOXY_URL" 2>/dev/null; then
+            chmod 600 "$tmp" 2>/dev/null || true
+            mv "$tmp" "$SERVICE_CONFIG"
+            echo "  - Persisted service proxy env updated (applied on the next restart)"
+        else
+            rm -f "$tmp"
+        fi
+        return 0
+    fi
+    if [[ -z "$(command -v jq 2>/dev/null)" ]]; then
+        "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
+        return 0
+    fi
+    if jq --arg p "$PRIVOXY_URL" '
+        .env = ((.env // {})
+          + {HTTPS_PROXY: $p, HTTP_PROXY: $p, ALL_PROXY: $p,
+             NO_PROXY: "localhost,127.0.0.1,100.64.0.0/10,.ts.net"})
+        | del(.env.DO_NOT_TRACK, .env.OTEL_SDK_DISABLED)
+    ' "$SERVICE_CONFIG" > "$tmp"; then
+        chmod 600 "$tmp" 2>/dev/null || true
+        mv "$tmp" "$SERVICE_CONFIG"
+        echo "  - Persisted service proxy env updated (applied on the next restart)"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+clear_service_env() {
+    if [[ ! -f "$SERVICE_CONFIG" ]]; then
+        "$OPENCODE_BIN" service unset env HTTPS_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env HTTP_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env ALL_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env NO_PROXY >/dev/null 2>&1 || true
+        return 0
+    fi
+    local count tmp="${SERVICE_CONFIG}.tmp.$$"
+    if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+        local rc=0
+        "$BUN_BIN" -e '
+const fs = require("fs");
+const [file, tmp] = [process.argv[1], process.argv[2]];
+let d;
+try { d = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { process.exit(1); }
+const env = d.env || {};
+const keys = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];
+if (!keys.some((k) => Object.prototype.hasOwnProperty.call(env, k))) process.exit(0);
+for (const k of keys) delete env[k];
+fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + "\n", { mode: 384 });
+process.exit(2);
+' "$SERVICE_CONFIG" "$tmp" 2>/dev/null || rc=$?
+        if [[ $rc -eq 2 && -f "$tmp" ]]; then
+            chmod 600 "$tmp" 2>/dev/null || true
+            mv "$tmp" "$SERVICE_CONFIG"
+            echo "  - Persisted service proxy env cleared (applied on the next restart)"
+        else
+            rm -f "$tmp"
+        fi
+        return 0
+    fi
+    if [[ -z "$(command -v jq 2>/dev/null)" ]]; then
+        "$OPENCODE_BIN" service unset env HTTPS_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env HTTP_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env ALL_PROXY >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env NO_PROXY >/dev/null 2>&1 || true
+        return 0
+    fi
+    count=$(jq -r '.env as $e
+        | (if $e.HTTPS_PROXY == null then 0 else 1 end)
+        + (if $e.HTTP_PROXY == null then 0 else 1 end)
+        + (if $e.ALL_PROXY == null then 0 else 1 end)
+        + (if $e.NO_PROXY == null then 0 else 1 end)
+    ' "$SERVICE_CONFIG" 2>/dev/null) || return 0
+    [[ "${count:-0}" -gt 0 ]] || return 0
+    if jq '
+        .env = ((.env // {})
+          | del(.HTTPS_PROXY, .HTTP_PROXY, .ALL_PROXY, .NO_PROXY))
+    ' "$SERVICE_CONFIG" > "$tmp"; then
+        chmod 600 "$tmp" 2>/dev/null || true
+        mv "$tmp" "$SERVICE_CONFIG"
+        echo "  - Persisted service proxy env cleared (applied on the next restart)"
+    else
+        rm -f "$tmp"
+    fi
+}
+
 is_port_listening() {
     local port="$1"
+    if [[ "$IS_WINDOWS" == "1" ]] && command -v netstat >/dev/null 2>&1; then
+        netstat -ano 2>/dev/null | awk -v p=":${port}" '$2 ~ (p "$") && $4 ~ /^LISTENING/ { found=1 } END { exit !found }'
+        return $?
+    fi
     if command -v nc >/dev/null 2>&1; then
         nc -z -w 1 127.0.0.1 "$port" >/dev/null 2>&1
     elif command -v lsof >/dev/null 2>&1; then
@@ -83,15 +404,31 @@ is_port_listening() {
     fi
 }
 
+UPSTREAM_CONF="${CONFIG_DIR}/upstream.conf"
+
 # ------------------------------------------------------------------------------
 # Privoxy Bridge Management
 # ------------------------------------------------------------------------------
+current_forward_line() {
+    if [[ -f "$UPSTREAM_CONF" ]]; then
+        local custom
+        custom="$(tr -d '\r\n' < "$UPSTREAM_CONF" 2>/dev/null || true)"
+        if [[ -n "$custom" ]]; then
+            echo "$custom"
+            return 0
+        fi
+    fi
+    echo "forward-socks5 / 127.0.0.1:${WARP_PORT} ."
+}
+
 ensure_privoxy_conf() {
     mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+    local forward_line
+    forward_line="$(current_forward_line)"
     local desired
     desired="$(cat << EOF
 listen-address 127.0.0.1:${PRIVOXY_PORT}
-forward-socks5 / 127.0.0.1:${WARP_PORT} .
+${forward_line}
 forwarded-connect-retries 3
 toggle 1
 enable-remote-toggle 0
@@ -108,23 +445,89 @@ EOF
     fi
 }
 
+FLEET_PRIVOXY_TASK="${OPENCODE_FLEET_PRIVOXY_TASK:-OpenCodeFleet Privoxy}"
+
+privoxy_task_exists() {
+    [[ "$IS_WINDOWS" == "1" ]] || return 1
+    command -v schtasks >/dev/null 2>&1 || return 1
+    schtasks //Query //TN "$FLEET_PRIVOXY_TASK" >/dev/null 2>&1
+}
+
+privoxy_task_start() {
+    schtasks //Run //TN "$FLEET_PRIVOXY_TASK" >/dev/null 2>&1 || true
+}
+
+privoxy_task_end() {
+    schtasks //End //TN "$FLEET_PRIVOXY_TASK" >/dev/null 2>&1 || true
+}
+
 privoxy_pid() {
-    if command -v lsof >/dev/null 2>&1; then
-        lsof -tiTCP:"${PRIVOXY_PORT}" -sTCP:LISTEN 2>/dev/null | head -1
+    local pid=""
+    if [[ "$IS_WINDOWS" == "1" ]] && command -v netstat >/dev/null 2>&1; then
+        pid=$(netstat -ano 2>/dev/null | awk -v p=":${PRIVOXY_PORT}" '$2 ~ (p "$") && $4 ~ /^LISTENING/ { print $5; exit }' | tr -d '\r')
     fi
+    if [[ -z "$pid" ]] && command -v lsof >/dev/null 2>&1; then
+        pid=$(lsof -tiTCP:"${PRIVOXY_PORT}" -sTCP:LISTEN 2>/dev/null | head -1 || true)
+    fi
+    if [[ -z "$pid" ]] && command -v ss >/dev/null 2>&1; then
+        pid=$(ss -tlnp "sport = :${PRIVOXY_PORT}" 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -1 || true)
+    fi
+    if [[ -z "$pid" ]] && command -v pgrep >/dev/null 2>&1; then
+        pid=$(pgrep -f "privoxy.*${PRIVOXY_CONF}" 2>/dev/null | head -1 || true)
+    fi
+    echo "$pid"
+}
+
+using_custom_upstream() {
+    [[ -s "$UPSTREAM_CONF" ]]
 }
 
 proxy_trace() {
-    curl -s --max-time 3 --connect-timeout 2 -x "${PRIVOXY_URL}" https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true
+    curl -s --max-time 4 --connect-timeout 2 -x "${PRIVOXY_URL}" https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true
 }
 
 proxy_is_warp() {
     proxy_trace | grep -qx 'warp=on'
 }
 
+proxy_is_healthy() {
+    if using_custom_upstream; then
+        proxy_trace | grep -q '^ip='
+    else
+        proxy_is_warp
+    fi
+}
+
+privoxy_uses_our_conf() {
+    local pid="$1"
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        [[ -n "$pid" ]] || return 1
+        local winconf cmdline
+        winconf=$(cygpath -w "$PRIVOXY_CONF" 2>/dev/null || printf '%s' "$PRIVOXY_CONF")
+        cmdline=$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=$pid').CommandLine" 2>/dev/null || true)
+        printf '%s' "$cmdline" | grep -Fq "$winconf"
+        return $?
+    fi
+    [[ -n "$pid" ]] && ps -p "$pid" -o args= 2>/dev/null | grep -Fq "$PRIVOXY_CONF"
+}
+
 stop_privoxy() {
     local pid
     pid="$(privoxy_pid)"
+
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        # The fleet scheduled task supervises Privoxy; end it before killing the
+        # child so the supervisor cannot race us with a fresh instance.
+        if privoxy_task_exists; then
+            privoxy_task_end
+            sleep 1
+        fi
+        if [[ -n "$pid" ]]; then
+            taskkill //PID "$pid" //F >/dev/null 2>&1 || true
+            sleep 1
+        fi
+        return 0
+    fi
 
     if [[ -n "$BREW_BIN" ]]; then
         "$BREW_BIN" services stop privoxy >/dev/null 2>&1 || true
@@ -142,17 +545,42 @@ stop_privoxy() {
 start_privoxy() {
     ensure_privoxy_conf
 
-    # A service may already own 8118. Only accept it if it actually forwards to WARP.
+    # A service may already own 8118. Only accept it if it actually forwards cleanly.
     if is_port_listening "${PRIVOXY_PORT}"; then
-        if proxy_is_warp; then
+        if proxy_is_healthy; then
             return 0
         fi
-        echo "  [!] Privoxy is running without the WARP forwarder; restarting with ${PRIVOXY_CONF}..." >&2
+        local existing_pid
+        existing_pid="$(privoxy_pid)"
+        if ! using_custom_upstream && privoxy_uses_our_conf "$existing_pid"; then
+            # Privoxy is already using our WARP forwarder config; don't kill it on a
+            # transient WARP handshake blip — ensure WARP is up and re-verify.
+            if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+                configure_warp >/dev/null 2>&1 || true
+            fi
+            if wait_for_warp_traffic 6; then
+                return 0
+            fi
+        fi
+        echo "  [!] Privoxy is running without a healthy upstream; restarting with ${PRIVOXY_CONF}..." >&2
         stop_privoxy
     fi
 
     # Prefer our own config: package services read their own config and bypass the bridge.
-    if [[ -n "$PRIVOXY_BIN" ]]; then
+    local started_by_task=0
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        if privoxy_task_exists; then
+            # The fleet task owns Privoxy. Ask the supervisor to start it; fall
+            # back to a direct hidden launch only on standalone installs.
+            started_by_task=1
+            privoxy_task_start
+        elif [[ -n "$PRIVOXY_BIN" ]]; then
+            local win_privoxy win_conf
+            win_privoxy=$(cygpath -w "$PRIVOXY_BIN")
+            win_conf=$(cygpath -w "$PRIVOXY_CONF")
+            powershell.exe -NoProfile -Command "Start-Process -FilePath '$win_privoxy' -ArgumentList '$win_conf' -WindowStyle Hidden" >/dev/null 2>&1 || true
+        fi
+    elif [[ -n "$PRIVOXY_BIN" ]]; then
         "$PRIVOXY_BIN" "$PRIVOXY_CONF" >/dev/null 2>&1 || true
     elif command -v systemctl >/dev/null 2>&1; then
         systemctl --user start privoxy >/dev/null 2>&1 || sudo -n systemctl start privoxy >/dev/null 2>&1 || true
@@ -161,12 +589,24 @@ start_privoxy() {
     fi
 
     local attempt
-    for attempt in {1..10}; do
-        if is_port_listening "${PRIVOXY_PORT}" && proxy_is_warp; then
+    for attempt in {1..20}; do
+        if is_port_listening "${PRIVOXY_PORT}" && proxy_is_healthy; then
             return 0
         fi
         sleep 0.5
     done
+
+    if [[ "$started_by_task" == "1" ]]; then
+        echo "  [!] Privoxy supervisor did not become healthy; recycling the task..." >&2
+        stop_privoxy
+        privoxy_task_start
+        for attempt in {1..20}; do
+            if is_port_listening "${PRIVOXY_PORT}" && proxy_is_healthy; then
+                return 0
+            fi
+            sleep 0.5
+        done
+    fi
 
     if ! is_port_listening "${PRIVOXY_PORT}"; then
         echo "  [!] Privoxy failed to listen on ${PRIVOXY_ADDR}." >&2
@@ -208,18 +648,18 @@ warp_available() {
 }
 
 warp_connected() {
-    warp_available && "$WARP_CLI" status 2>/dev/null | grep -q "Connected"
+    warp_available && "$WARP_CLI" --accept-tos status 2>/dev/null | grep -q "Connected"
 }
 
 warp_proxy_mode() {
-    warp_available && "$WARP_CLI" settings 2>/dev/null | grep -q "Mode: WarpProxy on port ${WARP_PORT}"
+    warp_available && "$WARP_CLI" --accept-tos settings 2>/dev/null | grep -q "Mode: WarpProxy on port ${WARP_PORT}"
 }
 
 LOCK_DIR="/tmp/opencode-proxy.lock.d"
 PROBING_FLAG="/tmp/opencode-proxy-probing.flag"
 
 acquire_lock() {
-    local max_wait="${1:-30}"
+    local max_wait="${1:-180}"
     local waited=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         if [[ -f "$LOCK_DIR/pid" ]]; then
@@ -233,7 +673,7 @@ acquire_lock() {
         sleep 0.5
         waited=$((waited + 1))
         if [[ $waited -ge $((max_wait * 2)) ]]; then
-            echo "  [!] Another proxy operation was holding the lock; taking over." >&2
+            echo "  [!] Proxy lock timed out after ${max_wait}s; taking over." >&2
             rm -rf "$LOCK_DIR" 2>/dev/null || true
         fi
     done
@@ -245,8 +685,15 @@ acquire_lock() {
 }
 
 release_lock() {
-    rm -f "$PROBING_FLAG" 2>/dev/null || true
-    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    local holder=""
+    if [[ -f "$LOCK_DIR/pid" ]]; then
+        holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    fi
+    if [[ -z "$holder" || "$holder" == "$$" ]]; then
+        rm -f "$PROBING_FLAG" 2>/dev/null || true
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
+    return 0
 }
 
 wait_for_warp_proxy() {
@@ -276,18 +723,22 @@ wait_for_warp_traffic() {
 warp_apply_proxy() {
     # WARP refuses a mode change while connected, and can keep a stale
     # "Connected" state with no listener. Always start from disconnected.
-    "$WARP_CLI" disconnect >/dev/null 2>&1 || true
+    "$WARP_CLI" --accept-tos disconnect >/dev/null 2>&1 || true
     sleep 0.5
-    "$WARP_CLI" mode proxy >/dev/null 2>&1 || "$WARP_CLI" set-mode proxy >/dev/null 2>&1 || true
-    "$WARP_CLI" proxy port "${WARP_PORT}" >/dev/null 2>&1 || "$WARP_CLI" set-proxy-port "${WARP_PORT}" >/dev/null 2>&1 || true
-    "$WARP_CLI" tunnel protocol set MASQUE >/dev/null 2>&1 || true
-    "$WARP_CLI" tunnel masque-options set h3-with-h2-fallback >/dev/null 2>&1 || true
-    "$WARP_CLI" debug high-timeouts enable >/dev/null 2>&1 || true
-    "$WARP_CLI" connect >/dev/null 2>&1 || true
+    "$WARP_CLI" --accept-tos mode proxy >/dev/null 2>&1 || "$WARP_CLI" --accept-tos set-mode proxy >/dev/null 2>&1 || true
+    "$WARP_CLI" --accept-tos proxy port "${WARP_PORT}" >/dev/null 2>&1 || "$WARP_CLI" --accept-tos set-proxy-port "${WARP_PORT}" >/dev/null 2>&1 || true
+    "$WARP_CLI" --accept-tos tunnel protocol set MASQUE >/dev/null 2>&1 || true
+    "$WARP_CLI" --accept-tos tunnel masque-options set h3-with-h2-fallback >/dev/null 2>&1 || true
+    "$WARP_CLI" --accept-tos debug high-timeouts enable >/dev/null 2>&1 || true
+    "$WARP_CLI" --accept-tos connect >/dev/null 2>&1 || true
 }
 
 restart_warp_service() {
-    if [[ "$OS_TYPE" == "Darwin" ]]; then
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        net stop CloudflareWARP >/dev/null 2>&1 || sc.exe stop CloudflareWARP >/dev/null 2>&1 || return 1
+        sleep 1
+        net start CloudflareWARP >/dev/null 2>&1 || sc.exe start CloudflareWARP >/dev/null 2>&1 || true
+    elif [[ "$OS_TYPE" == "Darwin" ]]; then
         sudo -n launchctl kickstart -k system/com.cloudflare.1dot1dot1dot1.macos.warp.daemon >/dev/null 2>&1 || return 1
     elif command -v systemctl >/dev/null 2>&1; then
         sudo -n systemctl restart warp-svc >/dev/null 2>&1 \
@@ -324,8 +775,10 @@ configure_warp() {
         wait_for_warp_proxy 40 && return 0
         echo "  [!] WARP restarted, but proxy port ${WARP_PORT} is still closed." >&2
     else
-        echo "  [!] Could not restart WARP (needs root). Run:" >&2
-        if [[ "$OS_TYPE" == "Darwin" ]]; then
+        echo "  [!] Could not restart WARP (needs administrator rights). Run:" >&2
+        if [[ "$IS_WINDOWS" == "1" ]]; then
+            echo "      net stop CloudflareWARP && net start CloudflareWARP   (elevated), or let the OpenCodeFleet watchdog do it" >&2
+        elif [[ "$OS_TYPE" == "Darwin" ]]; then
             echo "      sudo launchctl kickstart -k system/com.cloudflare.1dot1dot1dot1.macos.warp.daemon" >&2
         else
             echo "      sudo systemctl restart warp-svc" >&2
@@ -351,18 +804,29 @@ get_proxy_ip() {
 }
 
 get_direct_ip() {
-    curl -s --max-time 3 https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E "^ip=" | cut -d= -f2 || echo "unavailable"
+    local ip
+    ip=$(curl -s --max-time 3 https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E "^ip=" | cut -d= -f2 || true)
+    echo "${ip:-unavailable}"
 }
 
 trigger_key_rotation() {
     if ! warp_available; then
         return 1
     fi
-    "$WARP_CLI" tunnel rotate-keys >/dev/null 2>&1 || \
-    "$WARP_CLI" rotate-keys >/dev/null 2>&1 || \
-    ("$WARP_CLI" disconnect >/dev/null 2>&1 && sleep 0.5 && "$WARP_CLI" connect >/dev/null 2>&1) || true
+    "$WARP_CLI" --accept-tos tunnel rotate-keys >/dev/null 2>&1 || \
+    "$WARP_CLI" --accept-tos rotate-keys >/dev/null 2>&1 || \
+    ("$WARP_CLI" --accept-tos disconnect >/dev/null 2>&1 && sleep 0.5 && "$WARP_CLI" --accept-tos connect >/dev/null 2>&1) || true
 
-    # Rotation can drop the proxy listener; do not probe a dead port.
+    # Key rotation briefly transitions WARP through "Connecting" for 1-4s.
+    # Wait for it to settle before falling back to configure_warp (which disconnects).
+    local settle
+    for settle in {1..10}; do
+        if warp_connected && warp_proxy_mode && is_port_listening "${WARP_PORT}"; then
+            wait_for_warp_traffic 8 && return 0
+        fi
+        sleep 0.5
+    done
+
     if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
         configure_warp >/dev/null 2>&1 || true
     fi
@@ -374,61 +838,234 @@ trigger_fresh_registration() {
     trigger_key_rotation
 }
 
-bump_salt() {
-    local salt
-    salt=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
+write_identity() {
+    local salt="$1"
+    local tmp_file="${CONFIG_DIR}/identity.json.tmp.$$"
     mkdir -p "$CONFIG_DIR" 2>/dev/null || true
-    cat <<EOF > "${CONFIG_DIR}/identity.json" 2>/dev/null || true
+    if cat <<EOF > "$tmp_file" 2>/dev/null; then
 {
   "salt": "${salt}",
   "clientId": "cli",
   "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")"
 }
 EOF
+        mv -f "$tmp_file" "${CONFIG_DIR}/identity.json" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true
+    else
+        rm -f "$tmp_file" 2>/dev/null || true
+    fi
 }
 
-test_ip_quota() {
+bump_salt() {
     local salt
     salt=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
-    local proj_id="${salt:0:40}"
-    local raw_resp
-    local http_code
-    local resp_body
+    write_identity "$salt"
+}
 
-    raw_resp=$(curl -s -w "\nHTTP_STATUS:%{http_code}" \
-        --max-time 6 --connect-timeout 3 \
-        -x "${PRIVOXY_URL}" \
-        -X POST "https://opencode.ai/inference/openai/v1/chat/completions" \
-        -H "Content-Type: application/json" \
-        -H "Authorization: Bearer public" \
-        -H "User-Agent: opencode/latest/2.3.2/cli" \
-        -H "x-opencode-client: cli" \
-        -H "x-opencode-project: ${proj_id}" \
-        -H "x-opencode-session-id: ses_${salt}" \
-        -d '{"model": "deepseek-v4.1-flash-free", "max_tokens": 1, "messages": [{"role": "user", "content": "1"}]}' 2>&1 || true)
+LAST_RETRY_AFTER=""
 
-    http_code=$(printf '%s' "$raw_resp" | grep -o 'HTTP_STATUS:[0-9]*' | cut -d: -f2 || echo "000")
-    resp_body=$(printf '%s' "$raw_resp" | sed '/HTTP_STATUS:/d' || true)
-
-    if [[ "$http_code" == "200" ]]; then
-        return 0
+probe_model() {
+    local model="$1" tmpdir out rc=0
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/oc-quota.XXXXXX") || return 2
+    mkdir -p "$tmpdir/config/opencode" "$tmpdir/data"
+    printf '{"$schema":"https://opencode.ai/config.json","model":"%s"}\n' "$model" > "$tmpdir/config/opencode/opencode.json"
+    local xdg_config="$tmpdir/config" xdg_data="$tmpdir/data"
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        xdg_config=$(cygpath -w "$xdg_config")
+        xdg_data=$(cygpath -w "$xdg_data")
     fi
-    if [[ "$http_code" == "429" ]] || printf '%s' "$resp_body" | grep -qi -E "Free usage limit reached|FreeUsageLimitError|used today's free messages"; then
+    out=$(OPENCODE_PROXY_PROBING=1 XDG_CONFIG_HOME="$xdg_config" XDG_DATA_HOME="$xdg_data" \
+        HTTPS_PROXY="$PRIVOXY_URL" HTTP_PROXY="$PRIVOXY_URL" ALL_PROXY="$PRIVOXY_URL" \
+        NO_PROXY="localhost,127.0.0.1" \
+        timeout 20 "$OPENCODE_BIN" run --standalone -m "$model" "1+1" 2>&1) || rc=$?
+    rm -rf "$tmpdir"
+    if [[ $rc -ne 0 ]] && printf %s "$out" | grep -qi -E "Free usage limit reached|FreeUsageLimitError|used today.s free messages|RateLimit|QuotaExceeded|status[^0-9]*429|429 Too Many"; then
+        local ra
+        ra=$(printf %s "$out" | grep -oiE 'retry[-_ ]?after[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
+        if [[ -n "$ra" ]]; then
+            LAST_RETRY_AFTER="$ra"
+        fi
         return 1
     fi
-    local err_summary
-    err_summary=$(printf '%s' "$resp_body" | grep -iE "ECONNRESET|500|502|503|refused|error" | head -n 1)
-    if [[ -n "$err_summary" ]]; then
-        echo -n " [detail: $err_summary] " >&2
+    if [[ $rc -eq 0 ]]; then
+        return 0
     fi
     return 2
 }
 
+test_ip_quota() {
+    local model rc quota_seen=0
+    LAST_PROBE_MODEL=""
+    LAST_RETRY_AFTER=""
+    if [[ ${#REQUIRED_PROBE_MODELS[@]} -gt 0 ]]; then
+        # Probe the primary/triggering model so an unrelated secondary session's
+        # exhausted model cannot block rotation for the active thread.
+        model="${REQUIRED_PROBE_MODELS[0]}"
+        rc=0
+        probe_model "$model" || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            LAST_PROBE_MODEL="$model"
+            return 0
+        fi
+        return "$rc"
+    fi
+    for model in "${PROBE_MODELS[@]}"; do
+        if probe_model "$model"; then
+            LAST_PROBE_MODEL="$model"
+            return 0
+        else
+            rc=$?
+        fi
+        if [[ $rc -eq 1 ]]; then
+            quota_seen=1
+        fi
+    done
+    if [[ $quota_seen -eq 1 ]]; then
+        return 1
+    fi
+    return 2
+}
+
+process_alive() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 1
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        tasklist //FI "PID eq ${pid}" //NH 2>/dev/null | grep -qE "[[:space:]]${pid}([[:space:]]|$)"
+        return $?
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+
+service_pid() {
+    local svc_json="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json"
+    [[ -f "$svc_json" ]] || return 0
+    if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+        "$BUN_BIN" -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (d.pid) console.log(d.pid);
+} catch (e) {}
+' "$svc_json" 2>/dev/null || true
+        return 0
+    fi
+    python3 - "$svc_json" 2>/dev/null <<'PY' || true
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("pid", "") or "")
+except Exception:
+    pass
+PY
+}
+
+service_is_healthy() {
+    local svc_json="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json"
+    [[ -f "$svc_json" ]] || return 1
+    local info port pw code
+    if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+        info=$("$BUN_BIN" -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const u = new URL(d.url || "");
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  console.log(port + "\t" + (d.password || ""));
+} catch (e) {}
+' "$svc_json" 2>/dev/null) || true
+    else
+        info=$(python3 - "$svc_json" 2>/dev/null <<'PY'
+import json, sys, urllib.parse
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    u = urllib.parse.urlparse(d.get("url", ""))
+    print(f"{u.port or ''}\t{d.get('password') or ''}")
+except Exception:
+    pass
+PY
+) || true
+    fi
+    port="${info%%$'\t'*}"
+    pw="${info#*$'\t'}"
+    [[ -n "$port" ]] || return 1
+    code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 2 \
+        -u "opencode:${pw}" "http://127.0.0.1:${port}/api/info" 2>/dev/null || echo "000")
+    [[ "$code" == "200" ]]
+}
+
+restart_opencode_service() {
+    local old_pid new_pid restart_pid
+    old_pid="$(service_pid)"
+    rm -f "$PROBING_FLAG" 2>/dev/null || true
+    "$OPENCODE_BIN" service restart >/dev/null 2>&1 &
+    restart_pid=$!
+    local i
+    for i in {1..40}; do
+        new_pid="$(service_pid)"
+        if service_is_healthy; then
+            if [[ -z "$old_pid" || "$new_pid" != "$old_pid" ]] || ! process_alive "$old_pid"; then
+                kill "$restart_pid" 2>/dev/null || true
+                wait "$restart_pid" 2>/dev/null || true
+                return 0
+            fi
+        fi
+        sleep 0.5
+    done
+    kill "$restart_pid" 2>/dev/null || true
+    wait "$restart_pid" 2>/dev/null || true
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        # `opencode service restart` is a no-op on some Windows builds: the
+        # health check passes but the PID (and therefore the proxy env) never
+        # changes. Stop the real server; the scheduled-task supervisor owns
+        # the restart, and `service start` covers standalone installs.
+        if [[ -n "$old_pid" ]]; then
+            taskkill //PID "$old_pid" //F >/dev/null 2>&1 || true
+        fi
+        "$OPENCODE_BIN" service stop >/dev/null 2>&1 || true
+        if command -v powershell.exe >/dev/null 2>&1; then
+            # The runtime PID can be stale and `service stop` can no-op. Kill
+            # every real service process, then let the supervisor start one.
+            powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='opencode.exe'\" | Where-Object { \$_.CommandLine -match 'serve\s+--service' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >/dev/null 2>&1 || true
+            powershell.exe -NoProfile -Command "Start-ScheduledTask -TaskName 'OpenCodeFleet OpenCode'" >/dev/null 2>&1 || true
+        fi
+        for i in {1..30}; do
+            if service_is_healthy; then
+                return 0
+            fi
+            sleep 1
+        done
+        "$OPENCODE_BIN" service start >/dev/null 2>&1 || true
+        for i in {1..15}; do
+            if service_is_healthy; then
+                return 0
+            fi
+            sleep 1
+        done
+        return 1
+    fi
+    pkill -TERM -f "opencode serve --service" >/dev/null 2>&1 || true
+    for i in {1..10}; do
+        pgrep -f "opencode serve --service" >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    if pgrep -f "opencode serve --service" >/dev/null 2>&1; then
+        pkill -KILL -f "opencode serve --service" >/dev/null 2>&1 || true
+        sleep 0.5
+    fi
+    timeout 15 "$OPENCODE_BIN" service start >/dev/null 2>&1 || true
+    for i in {1..10}; do
+        if service_is_healthy; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 # Actively probes the egress IP against OpenCode and auto-rotates if the IP is already exhausted
 ensure_unexhausted_ip() {
-    local max_attempts="${1:-12}"
+    local max_attempts="${1:-6}"
     local attempt=1
     local rc=0
+    local net_failures=0
 
     while [[ $attempt -le $max_attempts ]]; do
         if ! is_port_listening "${PRIVOXY_PORT}"; then
@@ -453,31 +1090,63 @@ ensure_unexhausted_ip() {
         cur_ip=$(get_proxy_ip)
         printf "  [%d/%d] Probing IP %s ... " "$attempt" "$max_attempts" "$cur_ip"
 
-        if test_ip_quota; then
-            echo "✓ ACTIVE (fresh quota verified)"
+        rc=0
+        test_ip_quota || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            echo "✓ ACTIVE (fresh quota verified with ${LAST_PROBE_MODEL})"
             return 0
         else
-            rc=$?
             if [[ $rc -eq 2 ]]; then
-                echo "❌ PROXY/NETWORK FAILURE (not quota)"
+                # Transient MASQUE/Privoxy hiccup right after key rotation: settle and retry once
+                sleep 1
+                wait_for_warp_traffic 6 >/dev/null 2>&1 || true
+                rc=0
+                test_ip_quota || rc=$?
+                if [[ $rc -eq 0 ]]; then
+                    echo "✓ ACTIVE (fresh quota verified with ${LAST_PROBE_MODEL})"
+                    return 0
+                fi
+            fi
+            if [[ $rc -eq 2 ]]; then
+                net_failures=$((net_failures + 1))
+                echo "⚠️ PROXY/NETWORK FAILURE (not quota)"
+                if [[ $attempt -lt $max_attempts ]]; then
+                    echo "      Rotating to fresh Cloudflare WARP IP..."
+                    bump_salt
+                    trigger_key_rotation || true
+                    sleep 0.5
+                    stop_privoxy || true
+                    start_privoxy >/dev/null 2>&1 || true
+                    attempt=$((attempt + 1))
+                    continue
+                fi
                 echo "      Check: $WARP_CLI status && nc -zv 127.0.0.1 ${WARP_PORT}"
                 return 2
             fi
-            echo "⚠️ EXHAUSTED by another user in region."
+            echo "⚠️ EXHAUSTED for all probed free models on this IP."
             if [[ $attempt -lt $max_attempts ]]; then
                 echo "      Rotating to fresh Cloudflare WARP IP..."
                 bump_salt
                 trigger_key_rotation || true
-                sleep 0.8
+                sleep 0.5
+                stop_privoxy || true
+                start_privoxy >/dev/null 2>&1 || true
             fi
             attempt=$((attempt + 1))
         fi
     done
 
     echo "❌ Warning: Unable to confirm an unexhausted IP after $max_attempts attempts."
+    echo "  ℹ️  Probed free models: ${PROBE_MODELS[*]}"
+    echo "  ℹ️  Free-tier quota is per model as well as per IP; all probed models are exhausted on this egress IP."
+    if [[ -n "$LAST_RETRY_AFTER" ]]; then
+        local hrs=$((LAST_RETRY_AFTER / 3600))
+        local mins=$(((LAST_RETRY_AFTER % 3600) / 60))
+        echo "  ℹ️  Gateway retry-after: ${LAST_RETRY_AFTER}s (~${hrs}h ${mins}m, daily free bucket resets at 00:00 UTC / 05:30 IST)."
+    fi
     local direct_ip
     direct_ip=$(get_direct_ip)
-    echo "  ℹ️  Tip: If your local network ($direct_ip) has available quota, run 'opencode-proxy off' to bypass."
+    echo "  ℹ️  Tip: If you connect a non-WARP VPN/hotspot (direct IP: $direct_ip), run 'opencode-proxy off' to bypass WARP."
     return 1
 }
 
@@ -500,16 +1169,11 @@ enable_proxy() {
         return 1
     fi
     
-    echo "[3/4] Setting OpenCode service proxy environment variables..."
-    "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
-    
+    echo "[3/4] Ensuring OpenCode service proxy environment variables..."
+    sync_service_env
+
     echo "[4/4] Restarting OpenCode service..."
-    "$OPENCODE_BIN" service restart >/dev/null 2>&1 || pkill -f "opencode serve" >/dev/null 2>&1 || true
+    restart_opencode_service || true
     
     sleep 1
     IP=$(get_proxy_ip)
@@ -526,14 +1190,11 @@ enable_proxy() {
 
 disable_proxy() {
     echo "==> Disabling OpenCode WARP Proxy..."
-    echo "[1/2] Unsetting OpenCode proxy environment variables..."
-    "$OPENCODE_BIN" service unset env HTTPS_PROXY >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env HTTP_PROXY >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env ALL_PROXY >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env NO_PROXY >/dev/null 2>&1 || true
+    echo "[1/2] Clearing OpenCode proxy environment variables..."
+    clear_service_env
     
     echo "[2/2] Restarting OpenCode service..."
-    "$OPENCODE_BIN" service restart >/dev/null 2>&1 || true
+    restart_opencode_service || true
     
     DIRECT_IP=$(get_direct_ip)
     echo "✓ OpenCode proxy DISABLED"
@@ -542,8 +1203,7 @@ disable_proxy() {
 
 rotate_ip() {
     local force_new_reg="${1:-false}"
-    acquire_lock 45
-    trap 'release_lock' EXIT INT TERM
+    acquire_lock 180
     echo "==> Rotating Cloudflare WARP IP & Telemetry Salt..."
     OLD_IP=$(get_proxy_ip)
     echo "  - Previous IP: ${OLD_IP}"
@@ -555,8 +1215,12 @@ rotate_ip() {
     trigger_key_rotation || true
     sleep 0.5
 
+    # Drop stale Privoxy upstream connections so probes use the new WARP IP.
+    stop_privoxy || true
+    start_privoxy >/dev/null 2>&1 || true
+
     # 3. Verify unexhausted IP
-    if ! ensure_unexhausted_ip 12; then
+    if ! ensure_unexhausted_ip 6; then
         echo "  [!] IP rotation finished, but the quota could not be verified."
         release_lock
         trap - EXIT INT TERM
@@ -571,11 +1235,24 @@ rotate_ip() {
     trap - EXIT INT TERM
 }
 
+write_reset_result() {
+    local ok_val="$1"
+    # When reset-in-background.sh owns the reset lifecycle, it writes reset-result.json.
+    if [[ -d "/tmp/opencode-reset.lock.d" ]]; then
+        return 0
+    fi
+    local state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/opencode"
+    local result_file="${state_dir}/reset-result.json"
+    local tmp_file="${result_file}.tmp.$$"
+    local now_ms
+    now_ms=$(($(date +%s) * 1000))
+    mkdir -p "$state_dir" 2>/dev/null || true
+    printf '{"ok":%s,"finishedAt":%s,"reason":"manual","sessionID":"manual"}\n' \
+        "$ok_val" "$now_ms" > "$tmp_file" 2>/dev/null && mv -f "$tmp_file" "$result_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true
+}
+
 reset_identity() {
-    acquire_lock 45
-    trap 'release_lock; echo ""; echo "[!] Interrupted by user."; exit 130' INT
-    trap 'release_lock; exit 143' TERM
-    trap 'release_lock' EXIT
+    acquire_lock 180
     echo "==> Performing Resilient Privacy Reset & Proxy IP Rotation..."
     ensure_privacy_plugin
     
@@ -593,15 +1270,7 @@ reset_identity() {
     
     echo "[2/5] Generating fresh rotation salt (preserving local project DB identifiers)..."
     RANDOM_SALT=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
-    
-    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
-    cat <<EOF > "${CONFIG_DIR}/identity.json" 2>/dev/null || true
-{
-  "salt": "${RANDOM_SALT}",
-  "clientId": "cli",
-  "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")"
-}
-EOF
+    write_identity "${RANDOM_SALT}"
     rm -f "$HOME/.opencode/identity.json" \
         "${CONFIG_DIR}/opencode.jsonc.bak" \
         "$HOME/.opencode/opencode.jsonc.bak" 2>/dev/null || true
@@ -617,33 +1286,45 @@ EOF
         fi
     done
 
-    # Configure OpenCode service proxy settings without DO_NOT_TRACK (avoids anti-bot scrutiny)
-    "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1" >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
-    "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
-    
+    # Persist the proxy env without restarting the service: `service set env`
+    # bounces it, and every bounce injects a restart continuation into each live
+    # thread. The single restart at [5/5] applies any change that is still needed.
+    # Keeping the service up here also means the tunnel is verified before the
+    # one intentional restart, instead of leaving every thread dead for ~2 minutes.
+    sync_service_env
+
     echo "[3/5] Rotating Cloudflare WARP egress IP..."
     trigger_key_rotation || true
 
-    echo "[4/5] Purging daemon in-memory caches and restarting service..."
-    "$OPENCODE_BIN" service restart >/dev/null 2>&1 || pkill -f "opencode serve" >/dev/null 2>&1 || true
+    # Drop stale Privoxy upstream connections so the first probe uses the new IP.
+    stop_privoxy || true
+    start_privoxy >/dev/null 2>&1 || true
+
+    echo "[4/5] Actively testing & verifying quota on egress IP (auto-rotating if exhausted)..."
+    local quota_ok=0
+    if ensure_unexhausted_ip 8; then
+        quota_ok=1
+    fi
+
+    echo "[5/5] Restarting OpenCode service onto verified proxy tunnel..."
+    restart_opencode_service || true
     sleep 1
 
-    echo "[5/5] Actively testing & verifying quota on egress IP (auto-rotating if exhausted)..."
-    if ! ensure_unexhausted_ip 5; then
+    if [[ $quota_ok -ne 1 ]]; then
+        write_reset_result "false"
         echo "❌ RESET INCOMPLETE: quota could not be verified on WARP."
-        echo "  - The proxy settings were left intact."
+        echo "  - WARP, Privoxy, and OpenCode service were left healthy with a fresh salt."
         echo "  - Run '$0 status' to inspect WARP and Privoxy."
         release_lock
         trap - EXIT INT TERM
         return 1
     fi
 
-    sleep 1
+    write_reset_result "true"
     NEW_IP=$(get_proxy_ip)
+    local active_model configured
+    active_model="${LAST_PROBE_MODEL:-${PROBE_MODELS[0]}}"
+    configured="$(configured_model || true)"
 
     echo "✓ RESILIENT RESET COMPLETE"
     echo "  - Previous IP:            ${OLD_IP}"
@@ -652,14 +1333,32 @@ EOF
     echo "  - Local DB Projects:      Preserved (Useful identifiers untouched)"
     echo "  - Client Header:          cli (Standard)"
     echo "  - Directory Path:         Sanitized on-the-fly"
-    echo "  - Live Model Test:        opencode/deepseek-v4.1-flash-free (free tier)"
+    echo "  - Live Model Test:        ${active_model} (free tier)"
     echo "  - Quota Status:           100% Verified & Active"
     echo "  - Correlation to Past:    0%"
+    if [[ -z "${OPENCODE_PROBE_MODEL:-}" && -z "${OPENCODE_PROBE_MODELS:-}" && -n "$configured" && "$configured" != "$active_model" ]]; then
+        echo ""
+        echo "  ⚠️  Configured model ${configured} is exhausted."
+        echo "      Verified instead with ${active_model}."
+        echo "      Run: $0 model ${active_model}"
+    fi
     release_lock
     trap - EXIT INT TERM
 }
 
 guard() {
+    # Do not race with an active rotate/reset holding the proxy lock.
+    if [[ -d "$LOCK_DIR" ]]; then
+        local holder=""
+        holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+        if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+            return 0
+        fi
+        if [[ -z "$holder" && -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
+            return 0
+        fi
+    fi
+
     # 1. Keep /tmp/warp_service socket alive on macOS against daily tmp cleaner
     if [[ "$OS_TYPE" == "Darwin" && -S /tmp/warp_service ]]; then
         touch /tmp/warp_service 2>/dev/null || true
@@ -667,13 +1366,16 @@ guard() {
     
     # 2. WARP can report "Connected" while still in full-tunnel mode. Require the
     #    proxy listener too, otherwise Privoxy has nothing to forward to.
-    if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
-        configure_warp || true
+    #    Skip when a custom upstream (e.g., public proxy list or remote-pop) is active.
+    if ! using_custom_upstream; then
+        if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+            configure_warp || true
+        fi
     fi
-    
-    # 3. Privoxy must be listening and actually egressing through WARP.
+
+    # 3. Privoxy must be listening and actually egressing through its configured upstream.
     if ! start_privoxy; then
-        echo "guard: proxy is not routing through WARP" >&2
+        echo "guard: proxy is not routing through upstream" >&2
         return 1
     fi
 }
@@ -763,15 +1465,22 @@ run_with_auto_rotate() {
 configure_title_agent() {
     echo "==> Ensuring OpenCode thread title agent is properly configured..."
     local config_paths=(
-        "$HOME/.config/opencode/opencode.jsonc"
+        "${CONFIG_DIR}/opencode.json"
+        "${CONFIG_DIR}/opencode.jsonc"
+        "$HOME/.opencode/opencode.json"
         "$HOME/.opencode/opencode.jsonc"
-        "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.jsonc"
     )
+    local title_model
+    title_model="$(configured_model || true)"
+    if [[ -z "$title_model" ]]; then
+        title_model="${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}"
+    fi
     
     local updater_script='
 import sys, re
 
 path = sys.argv[1]
+model = sys.argv[2]
 try:
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
@@ -785,14 +1494,14 @@ if re.search(r"\"title\"\s*:\s*\{[^}]*\"model\"", content):
 if "\"agents\"" in content:
     new_content = re.sub(
         r"(\"agents\"\s*:\s*\{)",
-        r"\1\n    \"title\": {\n      \"model\": \"opencode/deepseek-v4.1-flash-free\"\n    },",
+        r"\1\n    \"title\": {\n      \"model\": \"" + model + "\"\n    },",
         content,
         count=1
     )
 else:
     new_content = re.sub(
         r"\{",
-        "{\n  \"agents\": {\n    \"title\": {\n      \"model\": \"opencode/deepseek-v4.1-flash-free\"\n    }\n  },",
+        "{\n  \"agents\": {\n    \"title\": {\n      \"model\": \"" + model + "\"\n    }\n  },",
         content,
         count=1
     )
@@ -804,18 +1513,39 @@ print("✓ Configured title agent in " + path)
 
     for p in "${config_paths[@]}"; do
         if [[ -f "$p" ]]; then
-            python3 -c "$updater_script" "$p" 2>/dev/null || true
+            if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+                "$BUN_BIN" -e '
+const fs = require("fs");
+const [path, model] = [process.argv[1], process.argv[2]];
+let content;
+try { content = fs.readFileSync(path, "utf8"); } catch (e) { content = "{}\n"; }
+if (/"title"\s*:\s*\{[^}]*"model"/.test(content)) {
+  console.log("✓ Title agent already configured in " + path);
+  process.exit(0);
+}
+let out;
+if (content.includes("\"agents\"")) {
+  out = content.replace(/("agents"\s*:\s*\{)/, "$1\n    \"title\": {\n      \"model\": \"" + model + "\"\n    },");
+} else {
+  out = content.replace(/\{/, "{\n  \"agents\": {\n    \"title\": {\n      \"model\": \"" + model + "\"\n    }\n  },");
+}
+fs.writeFileSync(path, out);
+console.log("✓ Configured title agent in " + path);
+' "$p" "$title_model" 2>/dev/null || true
+            else
+                python3 -c "$updater_script" "$p" "$title_model" 2>/dev/null || true
+            fi
             break
         fi
     done
     
-    "$OPENCODE_BIN" service restart >/dev/null 2>&1 || true
+    restart_opencode_service || true
 }
 
 backfill_session_titles() {
     echo "==> Backfilling titles for untitled/generic OpenCode sessions..."
     python3 -c '
-import json, subprocess, time
+import json, subprocess, sys, time
 
 res = subprocess.run(["opencode", "api", "get", "/api/session"], capture_output=True, text=True)
 try:
@@ -847,77 +1577,607 @@ for s in untitled:
 # ------------------------------------------------------------------------------
 resume_sessions() {
     local target="${2:-all}"
+    local db_path="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
     echo "==> Checking OpenCode sessions for durable auto-resume..."
 
-    python3 -c '
-import json, subprocess, sys
+    python3 - "$target" "$db_path" <<'PY'
+import json, os, sqlite3, subprocess, sys, time
 
 target = sys.argv[1] if len(sys.argv) > 1 else "all"
+db_path = sys.argv[2]
+resume_text = (
+    "Continue where you left off. The previous turn did not finish — "
+    "re-check the current state before re-running anything, and do not repeat work that already landed."
+)
 
-try:
-    res = subprocess.check_output(["opencode", "api", "get", "/api/session/active"], stderr=subprocess.DEVNULL)
-    active = json.loads(res.decode("utf-8")).get("data", {})
-except Exception as e:
-    print(f"Failed to query OpenCode API: {e}")
+if not os.path.exists(db_path):
+    print(f"Database not found: {db_path}")
     sys.exit(0)
 
-print(f"Active tracked sessions: {len(active)}")
+conn = sqlite3.connect(db_path, timeout=3.0)
+now_ms = int(time.time() * 1000)
+cutoff_10m = now_ms - 10 * 60 * 1000
+cutoff_5m = now_ms - 5 * 60 * 1000
+cutoff_90s = now_ms - 90 * 1000
 
+if target != "all":
+    rows = conn.execute(
+        "SELECT id, COALESCE(title, '(untitled)'), COALESCE(idle_outcome, ''), COALESCE(time_busy, 0), COALESCE(time_idle, 0) FROM session_v2 WHERE id = ?",
+        (target,),
+    ).fetchall()
+else:
+    rows = conn.execute(
+        """
+        SELECT id, COALESCE(title, '(untitled)'), COALESCE(idle_outcome, ''), COALESCE(time_busy, 0), COALESCE(time_idle, 0)
+        FROM session_v2
+        WHERE time_archived IS NULL
+          AND idle_outcome = 'failed'
+          AND time_updated > ?
+        ORDER BY time_updated DESC
+        LIMIT 10
+        """,
+        (cutoff_10m,),
+    ).fetchall()
+
+print(f"Candidate sessions: {len(rows)}")
 resumed_count = 0
-for sid in active:
-    if target != "all" and sid != target:
-        continue
+for sid, title, outcome, time_busy, time_idle in rows:
     try:
-        s_res = subprocess.check_output(["opencode", "api", "get", f"/api/session/{sid}"], stderr=subprocess.DEVNULL)
-        info = json.loads(s_res.decode("utf-8")).get("data", {})
-        title = info.get("title", "(untitled)")
-        outcome = info.get("outcome", "")
-        
-        db_path = "/Users/aashishpandey/.local/share/opencode/opencode.db"
-        sql = f"SELECT seq, type, json_extract(data, \"$.error.type\"), json_extract(data, \"$.content[1].state.status\") FROM session_message WHERE session_id = \"{sid}\" ORDER BY seq DESC LIMIT 1;"
-        m_out = subprocess.check_output(["sqlite3", db_path, sql], stderr=subprocess.DEVNULL).decode("utf-8").strip()
-        
-        is_running_tool = "running" in m_out or "streaming" in m_out
-        needs_resume = (outcome == "failed" or "provider." in m_out or target != "all") and not is_running_tool
-        
-        if is_running_tool:
-            print(f"  ⚙️  Busy [{sid}]: {title} (tool command running)")
-        elif needs_resume:
-            already = subprocess.run(["sqlite3", db_path, f"SELECT 1 FROM session_message WHERE session_id = \"{sid}\" AND instr(data, \"Please continue where you left off\") > 0 LIMIT 1;"], capture_output=True, text=True).stdout.strip()
-            if already:
-                print(f"  ✓ Already resumed [{sid}] ({outcome}): {title}")
-                continue
-            print(f"  ⚡ Resuming [{sid}] ({outcome}): {title}")
-            subprocess.run([
-                "opencode", "api", "post", f"/api/session/{sid}/prompt",
-                "-d", json.dumps({"text": "Please continue where you left off.", "resume": True})
-            ], capture_output=True)
+        if time_busy > time_idle:
+            print(f"  ⚙️  Busy [{sid}]: {title}")
+            continue
+
+        last_err_seq = conn.execute(
+            """
+            SELECT COALESCE(MAX(seq), 0) FROM session_message
+            WHERE session_id = ?
+              AND (
+                json_extract(data, '$.error.type') IS NOT NULL
+                OR json_extract(data, '$.error.message') LIKE '%Free usage limit%'
+                OR json_extract(data, '$.error.message') LIKE '%Rate limit%'
+              )
+            """,
+            (sid,),
+        ).fetchone()[0]
+        last_resume_seq, last_resume_at = conn.execute(
+            """
+            SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(time_created), 0)
+            FROM session_message
+            WHERE session_id = ?
+              AND (data LIKE '%continue where you left off%' OR data LIKE '%continue from where you left off%')
+            """,
+            (sid,),
+        ).fetchone()
+        in_window = conn.execute(
+            """
+            SELECT COUNT(*) FROM session_message
+            WHERE session_id = ?
+              AND (data LIKE '%continue where you left off%' OR data LIKE '%continue from where you left off%')
+              AND time_created > ?
+            """,
+            (sid, cutoff_5m),
+        ).fetchone()[0]
+
+        if in_window >= 10:
+            print(f"  ⚠️  Budget exhausted [{sid}]: {title}")
+            continue
+        if last_resume_at > cutoff_90s or (target == "all" and last_resume_seq > last_err_seq):
+            print(f"  ✓ Already resumed [{sid}] ({outcome}): {title}")
+            continue
+
+        print(f"  ⚡ Resuming [{sid}] ({outcome}): {title}")
+        res = subprocess.run([
+            "opencode", "api", "post", f"/api/session/{sid}/prompt",
+            "-d", json.dumps({"text": resume_text, "resume": True})
+        ], capture_output=True, text=True)
+        if res.returncode == 0:
             resumed_count += 1
         else:
-            print(f"  ✓ Active [{sid}] ({outcome}): {title}")
+            print(f"  ✗ Failed [{sid}]: {res.stderr.strip()}")
     except Exception as e:
         print(f"  ✗ Error checking {sid}: {e}")
 
 print(f"✓ Resumed {resumed_count} session(s).")
-' "$target"
+PY
 }
 
 ensure_symlinks() {
     local target_script="$HOME/.local/bin/opencode-proxy"
-    if [[ "$0" != "$target_script" && -f "$0" ]]; then
+    if [[ ! "$0" -ef "$target_script" && -f "$0" ]]; then
         mkdir -p "$HOME/.local/bin" "$HOME/.opencode/bin" 2>/dev/null || true
         cp -f "$0" "$HOME/.local/bin/opencode-proxy" 2>/dev/null || true
         chmod +x "$HOME/.local/bin/opencode-proxy" 2>/dev/null || true
-        ln -sf "$HOME/.local/bin/opencode-proxy" "$HOME/.opencode/bin/opencode-proxy" 2>/dev/null || true
+        if [[ "$IS_WINDOWS" == "1" ]]; then
+            cp -f "$0" "$HOME/.opencode/bin/opencode-proxy" 2>/dev/null || true
+        else
+            ln -sf "$HOME/.local/bin/opencode-proxy" "$HOME/.opencode/bin/opencode-proxy" 2>/dev/null || true
+        fi
     fi
 }
 ensure_symlinks
 
+set_upstream_proxy() {
+    local spec="$1"
+    local forward_line=""
+    case "$spec" in
+        warp|default)
+            rm -f "$UPSTREAM_CONF" 2>/dev/null || true
+            enable_proxy
+            return $?
+            ;;
+        http://*)
+            local hostport="${spec#http://}"
+            forward_line="forward / ${hostport}"
+            ;;
+        socks5://*|socks5h://*)
+            local hostport="${spec#*://}"
+            forward_line="forward-socks5 / ${hostport} ."
+            ;;
+        socks4://*|socks4a://*)
+            local hostport="${spec#*://}"
+            forward_line="forward-socks4a / ${hostport} ."
+            ;;
+        *)
+            echo "Usage: opencode-proxy upstream {warp|http://host:port|socks5://host:port|socks4://host:port}" >&2
+            return 1
+            ;;
+    esac
+
+    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+    printf '%s\n' "$forward_line" > "$UPSTREAM_CONF"
+    ensure_privoxy_conf
+    stop_privoxy
+    start_privoxy >/dev/null 2>&1 || true
+    sync_service_env
+    restart_opencode_service || true
+    bump_salt
+    echo "✓ Privoxy upstream set to: ${spec} (${forward_line})"
+}
+
+rotate_from_lists() {
+    local sample_size="${1:-400}"
+    acquire_lock 180
+    echo "==> Fetching public proxy lists & probing ${sample_size} random proxies against opencode.ai..."
+
+    local probe_model="${OPENCODE_PROBE_MODEL:-${REQUIRED_PROBE_MODELS[0]:-${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}}}"
+    probe_model="${probe_model#opencode/}"
+
+    local winner
+    winner=$(python3 - "$sample_size" "$probe_model" <<'PY'
+import urllib.request, concurrent.futures, subprocess, sys, random, os, json
+
+sample_size = int(sys.argv[1]) if len(sys.argv) > 1 else 400
+probe_model = sys.argv[2] if len(sys.argv) > 2 else "deepseek-v4.1-flash-free"
+sources = [
+    ("socks5", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt"),
+    ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt"),
+    ("socks4", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks4/data.txt"),
+    ("socks5", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"),
+    ("http", "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=2500&country=all&ssl=yes&anonymity=all"),
+    ("socks5", "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"),
+]
+
+proxies = []
+for proto, url in sources:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.7.1"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            for line in r.read().decode("utf-8", "ignore").splitlines():
+                line = line.strip().replace("http://", "").replace("socks5://", "").replace("socks4://", "")
+                if ":" in line and line[0].isdigit():
+                    proxies.append((proto, line))
+    except Exception:
+        pass
+
+uniq = list(dict.fromkeys(proxies))
+random.shuffle(uniq)
+sample = uniq[:sample_size]
+sys.stderr.write(f"  - Pool size: {len(uniq)} candidates; probing {len(sample)}...\n")
+
+def test_one(item):
+    proto, addr = item
+    proxy_arg = f"http://{addr}" if proto == "http" else (f"socks5h://{addr}" if proto == "socks5" else f"socks4a://{addr}")
+    salt = os.urandom(16).hex()
+    cmd = [
+        "curl", "-s", "-w", "\nHTTP_STATUS:%{http_code}",
+        "--max-time", "4", "--connect-timeout", "2",
+        "-x", proxy_arg,
+        "-X", "POST", "https://opencode.ai/inference/openai/v1/chat/completions",
+        "-H", "Content-Type: application/json",
+        "-H", "Authorization: Bearer public",
+        "-H", "User-Agent: opencode/latest/2.4.1/cli",
+        "-H", "x-opencode-client: cli",
+        "-H", f"x-opencode-project: {salt[:40]}",
+        "-H", f"x-opencode-session-id: ses_{salt}",
+        "-d", json.dumps({"model": probe_model, "max_tokens": 1, "messages": [{"role": "user", "content": "1"}]})
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    for line in res.stdout.splitlines():
+        if line.startswith("HTTP_STATUS:"):
+            code = line.split(":", 1)[1].strip()
+            if code != "000":
+                return (proto, addr, code)
+    return None
+
+counts = {}
+with concurrent.futures.ThreadPoolExecutor(max_workers=80) as ex:
+    for r in ex.map(test_one, sample):
+        if r:
+            proto, addr, code = r
+            counts[code] = counts.get(code, 0) + 1
+            if code == "200":
+                print(f"{proto}://{addr}")
+                sys.stderr.write(f"  ✓ Found working proxy: {proto}://{addr}\n")
+                sys.exit(0)
+
+sys.stderr.write(f"  ✗ 0 working proxies found (status counts: {counts}). Leaving existing proxy intact.\n")
+sys.exit(1)
+PY
+    ) || {
+        release_lock
+        trap - EXIT INT TERM
+        return 1
+    }
+
+    if [[ -n "$winner" ]]; then
+        set_upstream_proxy "$winner"
+        release_lock
+        trap - EXIT INT TERM
+        return 0
+    fi
+    release_lock
+    trap - EXIT INT TERM
+    return 1
+}
+
+show_model() {
+    local configured
+    configured="$(configured_model || true)"
+    echo "Configured model: ${configured:-unknown}"
+    echo "Probe order:      ${PROBE_MODELS[*]}"
+    echo "Last verified:    ${LAST_PROBE_MODEL:-not probed this run}"
+}
+
+set_model() {
+    local new="$1" path updated=0 ok=0
+    if [[ -z "$new" ]]; then
+        echo "Usage: $0 model <provider/model>" >&2
+        return 1
+    fi
+    for path in \
+        "${CONFIG_DIR}/opencode.json" \
+        "${CONFIG_DIR}/opencode.jsonc" \
+        "${HOME}/.opencode/opencode.json" \
+        "${HOME}/.opencode/opencode.jsonc"; do
+        [[ -f "$path" ]] || continue
+        cp -p "$path" "${path}.bak-model-$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+        ok=0
+        if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
+            if "$BUN_BIN" -e '
+const fs = require("fs");
+const [path, neu] = [process.argv[1], process.argv[2]];
+let text;
+try { text = fs.readFileSync(path, "utf8"); }
+catch (e) { console.error("cannot read " + path + ": " + e.message); process.exit(1); }
+let count = 0;
+let obj = null;
+try { obj = JSON.parse(text); } catch (e) { obj = null; }
+let out;
+if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+  obj.model = neu;
+  count++;
+  const agents = obj.agents && typeof obj.agents === "object" ? obj.agents : (obj.agents = {});
+  for (const name of ["build", "title"]) {
+    const agent = agents[name] && typeof agents[name] === "object" ? agents[name] : (agents[name] = {});
+    agent.model = neu;
+    count++;
+  }
+  out = JSON.stringify(obj, null, 2) + "\n";
+} else {
+  let n = 0;
+  out = text.replace(/("model"\s*:\s*")opencode\/[^"]+(")/g, (m, a, b) => {
+    n++;
+    return a + neu + b;
+  });
+  count += n;
+  if (count === 0) {
+    out = out.replace(/\{/, "{\n  \"model\": \"" + neu + "\",");
+    count++;
+  }
+  const agentBlock = "\"build\": {\"model\": \"" + neu + "\"}, \"title\": {\"model\": \"" + neu + "\"}";
+  if (!/"build"\s*:\s*\{[^}]*"model"/.test(out)) {
+    if (out.includes("\"agents\"")) {
+      out = out.replace(/("agents"\s*:\s*\{)/, "$1\n    " + agentBlock + ",");
+    } else {
+      out = out.replace(/\{/, "{\n  \"agents\": {" + agentBlock + "},");
+    }
+    count++;
+  }
+}
+if (count === 0) {
+  console.error("no model field found");
+  process.exit(1);
+}
+fs.writeFileSync(path, out);
+console.log("updated " + count + " model field(s)");
+' "$path" "$new"; then
+                ok=1
+            fi
+        else
+            if python3 - "$path" "$new" <<'PY'
+import json, re, sys
+path, new = sys.argv[1], sys.argv[2]
+try:
+    text = open(path, encoding="utf-8").read()
+except Exception as e:
+    print(f"cannot read {path}: {e}", file=sys.stderr)
+    sys.exit(1)
+
+count = 0
+obj = None
+try:
+    obj = json.loads(text)
+except Exception:
+    obj = None
+
+if isinstance(obj, dict):
+    obj["model"] = new
+    count += 1
+    agents = obj.setdefault("agents", {})
+    for name in ("build", "title"):
+        agent = agents.get(name)
+        if not isinstance(agent, dict):
+            agent = {}
+            agents[name] = agent
+        agent["model"] = new
+        count += 1
+    new_text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+else:
+    new_text, n = re.subn(
+        r'("model"\s*:\s*")opencode/[^"]+(")',
+        lambda m: m.group(1) + new + m.group(2),
+        text,
+    )
+    count += n
+    if count == 0:
+        new_text, n = re.subn(r'\{', '{\n  "model": "' + new + '",', new_text, count=1)
+        count += n
+    agent_block = '"build": {"model": "' + new + '"}, "title": {"model": "' + new + '"}'
+    if not re.search(r'"build"\s*:\s*\{[^}]*"model"', new_text):
+        if '"agents"' in new_text:
+            new_text, n = re.subn(r'("agents"\s*:\s*\{)', r'\1\n    ' + agent_block + ',', new_text, count=1)
+        else:
+            new_text, n = re.subn(r'\{', '{\n  "agents": {' + agent_block + '},', new_text, count=1)
+        count += n
+
+if count == 0:
+    print("no model field found", file=sys.stderr)
+    sys.exit(1)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(new_text)
+print(f"updated {count} model field(s)")
+PY
+            then
+                ok=1
+            fi
+        fi
+        if [[ $ok -eq 1 ]]; then
+            updated=1
+            echo "✓ Configured model set to $new in $path"
+            break
+        fi
+    done
+    if [[ $updated -ne 1 ]]; then
+        echo "❌ No OpenCode config found to update." >&2
+        return 1
+    fi
+    echo "==> Restarting OpenCode service to load the new model..."
+    restart_opencode_service || true
+    sleep 1
+    echo "✓ Model switch complete. Verify with: $0 test"
+}
+
+# ------------------------------------------------------------------------------
+# Remote-PoP WARP (WireGuard over UDP-capable SOCKS5 via sing-box)
+# ------------------------------------------------------------------------------
+REMOTE_WARP_PORT=41000
+REMOTE_WARP_CONF="/tmp/opencode-remote-warp.json"
+REMOTE_WARP_LOG="/tmp/opencode-remote-warp.log"
+REMOTE_WARP_PID="${HOME}/.local/state/opencode/remote-warp.pid"
+
+remote_pop_stop_daemon() {
+    if [[ -f "$REMOTE_WARP_PID" ]]; then
+        local pid
+        pid=$(cat "$REMOTE_WARP_PID" 2>/dev/null || true)
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            sleep 0.3
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$REMOTE_WARP_PID" 2>/dev/null || true
+    fi
+    pkill -f "sing-box run -c ${REMOTE_WARP_CONF}" 2>/dev/null || true
+    rm -f "$REMOTE_WARP_CONF" 2>/dev/null || true
+}
+
+remote_pop_off() {
+    echo "==> Disabling Remote-PoP WARP..."
+    remote_pop_stop_daemon
+    set_upstream_proxy warp
+}
+
+remote_pop_status() {
+    if [[ -f "$REMOTE_WARP_PID" ]] && kill -0 "$(cat "$REMOTE_WARP_PID" 2>/dev/null)" 2>/dev/null; then
+        local trace
+        trace=$(curl -s --max-time 4 --socks5-hostname "127.0.0.1:${REMOTE_WARP_PORT}" https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|colo|loc|warp)=' | tr '\n' ' ')
+        echo "Remote-PoP WARP: Running (127.0.0.1:${REMOTE_WARP_PORT}) -> ${trace:-unreachable}"
+    else
+        echo "Remote-PoP WARP: Stopped"
+    fi
+}
+
+remote_pop_on() {
+    if [[ -z "$SINGBOX_BIN" ]]; then
+        echo "❌ sing-box is not installed. Install with: brew install sing-box" >&2
+        return 1
+    fi
+
+    echo "==> Finding UDP-capable non-DEL SOCKS5 relay for Remote-PoP WARP..."
+    local candidates
+    candidates=$(python3 - <<'PY'
+import urllib.request, socket, struct, concurrent.futures, random
+
+urls = [
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3000&country=US,SG,DE,JP,GB,NL,FR",
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
+]
+raw = []
+for u in urls:
+    try:
+        req = urllib.request.Request(u, headers={"User-Agent": "curl/8.7.1"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            for line in r.read().decode("utf-8", "ignore").splitlines():
+                line = line.strip().replace("socks5://", "")
+                if ":" in line and line[0].isdigit():
+                    raw.append(line)
+    except Exception:
+        pass
+
+uniq = list(dict.fromkeys(raw))
+# Keep high-signal filtered ProxyScrape entries near the front, then shuffle tail
+head, tail = uniq[:120], uniq[120:]
+random.shuffle(tail)
+sample = (head + tail)[:250]
+
+dns_q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0ac\x6coudflare\x03com\x00\x00\x01\x00\x01"
+pkt = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack("!H", 53) + dns_q
+
+def probe(p):
+    try:
+        host, port = p.split(":")[0], int(p.split(":")[1])
+    except Exception:
+        return None
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect((host, port))
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            return None
+        s.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+        r = s.recv(10)
+        if len(r) < 10 or r[1] != 0x00:
+            return None
+        relay_ip = socket.inet_ntoa(r[4:8])
+        relay_port = struct.unpack("!H", r[8:10])[0]
+        if relay_ip == "0.0.0.0":
+            relay_ip = host
+        if relay_ip.startswith(("10.", "127.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.")):
+            return None
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(2.0)
+        try:
+            u.sendto(pkt, (relay_ip, relay_port))
+            u.recvfrom(4096)
+        finally:
+            u.close()
+        return p
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=40) as ex:
+    for res in ex.map(probe, sample):
+        if res:
+            print(res)
+PY
+)
+    if [[ -z "$candidates" ]]; then
+        echo "❌ No UDP-forwarding SOCKS5 relays found right now." >&2
+        return 1
+    fi
+
+    local kp priv pub reg
+    kp=$("$SINGBOX_BIN" generate wg-keypair)
+    priv=$(printf '%s\n' "$kp" | awk '/PrivateKey:/{print $2}')
+    pub=$(printf '%s\n' "$kp" | awk '/PublicKey:/{print $2}')
+    local tos_ts
+    tos_ts=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z" 2>/dev/null || echo "2026-12-01T00:00:00.000Z")
+    reg=$(curl -s --max-time 8 -X POST https://api.cloudflareclient.com/v0a2158/reg \
+        -H 'Content-Type: application/json; charset=UTF-8' \
+        -H 'User-Agent: okhttp/3.12.1' \
+        -d "{\"key\":\"$pub\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"${tos_ts}\",\"model\":\"PC\",\"serial_number\":\"\",\"locale\":\"en_US\"}" || true)
+    if [[ -z "$reg" ]] || ! printf %s "$reg" | grep -q '"config"'; then
+        echo "❌ Failed to register temporary WARP key for Remote-PoP." >&2
+        return 1
+    fi
+
+    local relay trace colo ip warp_state
+    while IFS= read -r relay; do
+        [[ -z "$relay" ]] && continue
+        echo "  - Trying WARP-over-SOCKS5 via ${relay}..."
+        remote_pop_stop_daemon
+        python3 - "$priv" "$reg" "$relay" "$REMOTE_WARP_PORT" "$REMOTE_WARP_CONF" <<'PY'
+import sys, json, base64
+priv, reg_raw, relay, listen_port, out_path = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+host, port = relay.split(":")[0], int(relay.split(":")[1])
+cfg = json.loads(reg_raw)["config"]
+addr4 = cfg["interface"]["addresses"]["v4"] + "/32"
+addr6 = cfg["interface"]["addresses"]["v6"] + "/128"
+peer_pub = cfg["peers"][0]["public_key"]
+reserved = list(base64.b64decode(cfg["client_id"])[:3])
+sb = {
+    "log": {"level": "warn"},
+    "dns": {"servers": [{"tag": "cf-dns", "type": "udp", "server": "1.1.1.1", "detour": "warp-out"}]},
+    "inbounds": [{"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": listen_port}],
+    "endpoints": [{
+        "type": "wireguard", "tag": "warp-out", "system": False,
+        "address": [addr4, addr6], "private_key": priv, "mtu": 1280,
+        "peers": [{"address": "162.159.192.4", "port": 2408, "public_key": peer_pub, "allowed_ips": ["0.0.0.0/0", "::/0"], "reserved": reserved}],
+        "detour": "socks-out"
+    }],
+    "outbounds": [{"type": "socks", "tag": "socks-out", "server": host, "server_port": port, "version": "5"}],
+    "route": {"final": "warp-out"}
+}
+with open(out_path, "w") as f:
+    json.dump(sb, f, indent=2)
+PY
+        mkdir -p "$(dirname "$REMOTE_WARP_PID")" 2>/dev/null || true
+        nohup "$SINGBOX_BIN" run -c "$REMOTE_WARP_CONF" >"$REMOTE_WARP_LOG" 2>&1 &
+        echo $! > "$REMOTE_WARP_PID"
+        sleep 2.5
+        trace=$(curl -s --max-time 6 --socks5-hostname "127.0.0.1:${REMOTE_WARP_PORT}" https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+        colo=$(printf '%s\n' "$trace" | awk -F= '/^colo=/{print $2}')
+        ip=$(printf '%s\n' "$trace" | awk -F= '/^ip=/{print $2}')
+        warp_state=$(printf '%s\n' "$trace" | awk -F= '/^warp=/{print $2}')
+        if [[ "$warp_state" == "on" && -n "$colo" && "$colo" != "DEL" ]]; then
+            echo "✓ Remote-PoP WARP connected: ip=${ip} colo=${colo} warp=${warp_state}"
+            set_upstream_proxy "socks5://127.0.0.1:${REMOTE_WARP_PORT}"
+            return 0
+        fi
+        echo "  [!] Relay ${relay} failed or stayed on DEL (colo=${colo:-none}, warp=${warp_state:-off})"
+    done <<< "$candidates"
+
+    remote_pop_stop_daemon
+    echo "❌ Could not establish a non-DEL Remote-PoP WARP tunnel." >&2
+    return 1
+}
+
 # ------------------------------------------------------------------------------
 # Entrypoint Dispatcher
 # ------------------------------------------------------------------------------
+if [[ "${1:-}" == "--remote-pop" ]] || [[ "${2:-}" == "--remote-pop" ]]; then
+    remote_pop_on
+    exit $?
+fi
+
 case "$1" in
-    on)
+    on|warp)
+        rm -f "$UPSTREAM_CONF" 2>/dev/null || true
         enable_proxy
         ;;
     off)
@@ -929,6 +2189,23 @@ case "$1" in
         ;;
     rotate-reg|new-reg)
         rotate_ip "true"
+        ;;
+    lists|list-rotate)
+        shift
+        rotate_from_lists "$@"
+        ;;
+    upstream)
+        shift
+        set_upstream_proxy "$@"
+        ;;
+    remote-pop|remote-warp)
+        shift
+        case "${1:-on}" in
+            on|start) remote_pop_on ;;
+            off|stop) remote_pop_off ;;
+            status)   remote_pop_status ;;
+            *)        echo "Usage: opencode-proxy remote-pop {on|off|status}" >&2; exit 1 ;;
+        esac
         ;;
     reset|reset-identity|rotate-all)
         reset_identity
@@ -950,11 +2227,19 @@ case "$1" in
         configure_title_agent
         backfill_session_titles
         ;;
+    model|set-model)
+        shift
+        if [[ $# -eq 0 ]]; then
+            show_model
+        else
+            set_model "$1"
+        fi
+        ;;
     status)
         show_status
         ;;
     *)
-        echo "Usage: opencode-proxy {on|off|rotate|reset|resume|test|titles|run <args>|guard|status}"
+        echo "Usage: opencode-proxy {on|off|rotate|reset|lists [N]|upstream <url>|resume|test|titles|model [name]|run <args>|guard|status}"
         exit 1
         ;;
 esac

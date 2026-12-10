@@ -2,3 +2,5 @@
 *.log
 identity.json
 opencode.jsonc.bak
+windows/fleet.json
+windows/*.token
