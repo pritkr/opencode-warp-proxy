@@ -230,7 +230,7 @@ Per-PC Cloudflare tunnels are fine for a handful of machines. For the lab, put
 
 ```powershell
 cloudflared tunnel create oc-lab
-cloudflared tunnel route dns oc-lab oc-lab-gateway.prit.eu.org
+cloudflared tunnel route dns oc-lab oc-lab-gateway.<your-zone>
 cloudflared tunnel route ip add 10.20.0.0/16 <tunnel-id>
 ```
 

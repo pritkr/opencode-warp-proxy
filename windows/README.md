@@ -25,9 +25,9 @@ Everything runs in the background. After the first elevated setup there are no U
 
 ```json
 {
-  "MachineName": "samsung",
+  "MachineName": "desktop-1",
   "OpenCodePort": 4096,
-  "OpenCodeUser": "DESKTOP-EXAMPLE\\ashut",
+  "OpenCodeUser": "DESKTOP-EXAMPLE\\labuser",
   "EnableSsh": true,
   "EnableTunnel": false,
   "TunnelHostname": "",
@@ -222,56 +222,78 @@ The watchdog is always SYSTEM and always starts at boot, so it can repair the st
 
 ## Remote access: Cloudflare Tunnel + Access
 
-This is the recommended replacement for Tailscale on these machines. It uses the existing Cloudflare account and zones, needs no VPS, and opens no inbound firewall ports.
+This is the recommended replacement for Tailscale on these machines. It uses
+your own Cloudflare account and zone, needs no VPS, and opens no inbound
+firewall ports. Keep personal account details (email address, zone name,
+Zero Trust auth domain, tunnel IDs) out of this repository and out of any
+documentation shown to fleet users; they are not needed to run the fleet.
 
 ### One-time account enablement
 
-This Cloudflare account already has Access enabled, with:
+Enable Access once in your Cloudflare account, with:
 
-- Zero Trust auth domain: `twilight-limit-f082.cloudflareaccess.com`
-- Access application `OpenCode Fleet`, currently covering `oc-samsung.prit.eu.org` and `oc-ssh-samsung.prit.eu.org`
-- Allow policy `Owner` for `pritkumarrrr@gmail.com` (all configured identity providers, including Cloudflare's one-time PIN)
+- Zero Trust auth domain: `<your-team>.cloudflareaccess.com`
+- Access application `OpenCode Fleet`, covering `oc-<machine>.<your-zone>`
+  and `oc-ssh-<machine>.<your-zone>`
+- Allow policy for your lab/admin identity (for example a lab admin group
+  or Cloudflare's one-time PIN). Do not record a personal email address in
+  shared docs or on fleet machines.
 
-Add each new machine's web and SSH hostnames to that application (or create a per-machine application). Keep hostnames one level below the zone, for example `oc-<machine>.prit.eu.org` and `oc-ssh-<machine>.prit.eu.org`. Cloudflare's Universal SSL certificate covers `prit.eu.org` and `*.prit.eu.org`, not two-level names such as `machine.oc.prit.eu.org`; those fail the TLS handshake at the edge unless the zone has Advanced Certificate Manager or Total TLS.
+Add each new machine's web and SSH hostnames to that application (or create
+a per-machine application). Keep hostnames one level below the zone, for
+example `oc-<machine>.<your-zone>` and `oc-ssh-<machine>.<your-zone>`.
+Cloudflare's Universal SSL certificate covers `<your-zone>` and
+`*.<your-zone>`, not two-level names such as `machine.oc.<your-zone>`; those
+fail the TLS handshake at the edge unless the zone has Advanced Certificate
+Manager or Total TLS.
 
-For a different Cloudflare account, Access must be enabled once. The API returns `access.api.error.not_enabled` until then; either click **Enable Access** in Zero Trust -> Settings, or create the organization via `POST /accounts/{id}/access/organizations`. Then add an identity provider (one-time PIN works without external setup) and create the application and allow policy.
+For a different Cloudflare account, Access must be enabled once. The API
+returns `access.api.error.not_enabled` until then; either click **Enable
+Access** in Zero Trust -> Settings, or create the organization via
+`POST /accounts/{id}/access/organizations`. Then add an identity provider
+(one-time PIN works without external setup) and create the application and
+allow policy.
 
-### Current deployment
+### Example deployment
 
 | Machine | Tunnel | Web | SSH |
 |---|---|---|---|
-| Samsung | `oc-samsung` (`9492ed34-fbda-41cb-a3e6-5362ee30ec74`) | `https://oc-samsung.prit.eu.org` | `oc-ssh-samsung.prit.eu.org` |
+| desktop-1 | `oc-desktop-1` | `https://oc-desktop-1.<your-zone>` | `oc-ssh-desktop-1.<your-zone>` |
 
-The tunnel, remote ingress, DNS records, and Access policy are provisioned. The connector is installed on Samsung by bootstrap. The tunnel token is kept outside the repository at `~/.config/opencode-fleet/oc-samsung.token` on the admin Mac; copy it to the Windows machine and pass `-TunnelTokenFile`.
+The tunnel, remote ingress, DNS records, and Access policy are provisioned
+per deployment. The connector is installed by bootstrap. Keep each tunnel
+token outside the repository on the admin machine (for example
+`~/.config/opencode-fleet/<machine>.token`); copy it to the Windows machine
+and pass `-TunnelTokenFile`.
 
 ### Per-machine tunnel
 
 The tunnel helper writes to `C:\ProgramData\OpenCodeFleet` by default, so run it from an elevated PowerShell on a machine where `cloudflared tunnel login` has been completed (or with `CLOUDFLARE_API_TOKEN` set). It creates the tunnel, DNS routes, and token file:
 
 ```powershell
-.\provision-tunnel.ps1 -Name oc-samsung -Hostname oc-samsung.prit.eu.org -SshHostname oc-ssh-samsung.prit.eu.org
+.\provision-tunnel.ps1 -Name oc-desktop-1 -Hostname oc-desktop-1.<your-zone> -SshHostname oc-ssh-desktop-1.<your-zone>
 ```
 
 Or run the commands manually:
 
 ```bash
-cloudflared tunnel create oc-samsung
-cloudflared tunnel route dns oc-samsung oc-samsung.prit.eu.org
-cloudflared tunnel route dns oc-samsung oc-ssh-samsung.prit.eu.org
-cloudflared tunnel token oc-samsung
+cloudflared tunnel create oc-desktop-1
+cloudflared tunnel route dns oc-desktop-1 oc-desktop-1.<your-zone>
+cloudflared tunnel route dns oc-desktop-1 oc-ssh-desktop-1.<your-zone>
+cloudflared tunnel token oc-desktop-1
 ```
 
-In Zero Trust -> Networks -> Tunnels -> `oc-samsung` -> Public Hostnames, add:
+In Zero Trust -> Networks -> Tunnels -> `oc-desktop-1` -> Public Hostnames, add:
 
 | Hostname | Service |
 |---|---|
-| `oc-samsung.prit.eu.org` | `http://127.0.0.1:4096` |
-| `oc-ssh-samsung.prit.eu.org` | `ssh://127.0.0.1:22` |
+| `oc-desktop-1.<your-zone>` | `http://127.0.0.1:4096` |
+| `oc-ssh-desktop-1.<your-zone>` | `ssh://127.0.0.1:22` |
 
 Save the token to a protected file, then run bootstrap with it:
 
 ```powershell
-.\bootstrap.ps1 -ConfigPath .\fleet.json -TunnelTokenFile C:\path\to\oc-samsung.token
+.\bootstrap.ps1 -ConfigPath .\fleet.json -TunnelTokenFile C:\path\to\oc-desktop-1.token
 ```
 
 or pass `-TunnelToken` directly. The token is copied to `C:\ProgramData\OpenCodeFleet\config\tunnel.token` with a private ACL. The watchdog reinstalls the cloudflared service from that token if the service disappears.
@@ -279,13 +301,12 @@ or pass `-TunnelToken` directly. The token is copied to `C:\ProgramData\OpenCode
 If you use Access for SSH, install `cloudflared` on the client and use a short-lived Access token:
 
 ```bash
-cloudflared access ssh --hostname oc-ssh-samsung.prit.eu.org
+cloudflared access ssh --hostname oc-ssh-desktop-1.<your-zone>
 ```
 
-For browser access to OpenCode, the Access application protects `oc-samsung.prit.eu.org` before the request reaches the tunnel.
+For browser access to OpenCode, the Access application protects `oc-desktop-1.<your-zone>` before the request reaches the tunnel.
 
 If no token is supplied, bootstrap leaves the tunnel disabled and the local proxy stack still works. `EnableTunnel` stays in `fleet.json`, so a later run with a token can enable it without redoing the local setup.
-
 ## SSH details
 
 `EnableSsh` installs the OpenSSH Server capability, sets `ListenAddress 127.0.0.1`, disables password authentication, and enables public-key authentication.
