@@ -1,6 +1,6 @@
 # Future Setup: Direction, Vision, and Polish Plan
 
-> Decisions locked from a grill-me session (2026-12-11). This is the target
+> Decisions locked from a grill-me session (2026-12-11). Deep-dive evidence and proof gates for Rex remote access: [`REX-RESEARCH-PREP.md`](REX-RESEARCH-PREP.md). This is the target
 > every future change is measured against. If a change fights this document,
 > either change the change or update this document — silently drifting is how
 > the current accidental setup happened.
