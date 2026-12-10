@@ -31,8 +31,8 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 PRIVOXY_CONF="${CONFIG_DIR}/privoxy.conf"
 
 # Native Windows Python must be used: the WindowsApps python3.exe is a Store stub.
-PYTHON_BIN=""
-if [[ "$IS_WINDOWS" == "1" ]]; then
+PYTHON_BIN="${PYTHON_BIN:-}"
+if [[ -z "$PYTHON_BIN" && "$IS_WINDOWS" == "1" ]]; then
     for _py in "$HOME"/AppData/Local/Programs/Python/Python*/python.exe; do
         if [[ -x "$_py" ]]; then PYTHON_BIN="$_py"; break; fi
     done
@@ -40,6 +40,42 @@ fi
 if [[ -n "$PYTHON_BIN" ]]; then
     python3() { "$PYTHON_BIN" "$@"; }
 fi
+
+# macOS and Git Bash do not always ship GNU timeout; a missing timeout would
+# turn every quota probe into exit 127 and make a healthy IP look exhausted.
+run_with_timeout() {
+    local seconds="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$seconds" "$@"
+        return $?
+    fi
+    "$@" &
+    local pid=$! watcher status=0
+    # Detach the killer's stdio: its sleep inherits the caller's stdout, and in
+    # `out=$(... run_with_timeout ...)` that orphan would hold the pipe open for
+    # the full timeout even though the command already finished.
+    ( sleep "$seconds"; kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 < /dev/null &
+    watcher=$!
+    # `wait` returns the killed command's status; under `set -e` that must be
+    # captured, not propagated before the watcher is stopped.
+    wait "$pid" || status=$?
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    return $status
+}
+
+# Commands that still embed Python must fail loudly on Windows instead of
+# falling through to the Store python3.exe stub and printing a success line.
+require_python() {
+    if [[ "$IS_WINDOWS" == "1" ]]; then
+        [[ -n "$PYTHON_BIN" ]] && return 0
+    else
+        command -v python3 >/dev/null 2>&1 && return 0
+    fi
+    echo "❌ This command needs a native Python 3; set PYTHON_BIN. The Windows fleet plugin and watchdog do not use Python." >&2
+    return 1
+}
 
 # ------------------------------------------------------------------------------
 # Discovery & Port Probing
@@ -280,6 +316,17 @@ sync_service_env() {
         "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
         return 0
     fi
+    if [[ "$IS_WINDOWS" != "1" && -z "$(command -v jq 2>/dev/null)" ]]; then
+        # No jq: use the CLI's own env writer. This check comes before the
+        # service_env_differs short-circuit, so the fallback is reachable.
+        "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
+        "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
+        return 0
+    fi
     service_env_differs || return 0
     local tmp="${SERVICE_CONFIG}.tmp.$$"
     if [[ "$IS_WINDOWS" == "1" && -n "$BUN_BIN" ]]; then
@@ -302,15 +349,6 @@ fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + "\n", { mode: 384 });
         else
             rm -f "$tmp"
         fi
-        return 0
-    fi
-    if [[ -z "$(command -v jq 2>/dev/null)" ]]; then
-        "$OPENCODE_BIN" service set env HTTPS_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-        "$OPENCODE_BIN" service set env HTTP_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-        "$OPENCODE_BIN" service set env ALL_PROXY "${PRIVOXY_URL}" >/dev/null 2>&1 || true
-        "$OPENCODE_BIN" service set env NO_PROXY "localhost,127.0.0.1,100.64.0.0/10,.ts.net" >/dev/null 2>&1 || true
-        "$OPENCODE_BIN" service unset env DO_NOT_TRACK >/dev/null 2>&1 || true
-        "$OPENCODE_BIN" service unset env OTEL_SDK_DISABLED >/dev/null 2>&1 || true
         return 0
     fi
     if jq --arg p "$PRIVOXY_URL" '
@@ -441,11 +479,19 @@ socket-timeout 300
 EOF
 )"
     if [[ ! -f "$PRIVOXY_CONF" ]] || [[ "$(cat "$PRIVOXY_CONF" 2>/dev/null)" != "$desired" ]]; then
-        printf '%s\n' "$desired" > "$PRIVOXY_CONF"
+        # Atomic replace: the supervisor can start Privoxy at any instant and
+        # must never read a half-written forwarder config after a crash.
+        local tmp="${PRIVOXY_CONF}.tmp.$$"
+        if ! printf '%s\n' "$desired" > "$tmp" 2>/dev/null; then
+            rm -f "$tmp" 2>/dev/null || true
+        elif ! mv -f "$tmp" "$PRIVOXY_CONF" 2>/dev/null; then
+            rm -f "$tmp" 2>/dev/null || true
+        fi
     fi
 }
 
 FLEET_PRIVOXY_TASK="${OPENCODE_FLEET_PRIVOXY_TASK:-OpenCodeFleet Privoxy}"
+FLEET_OPENCODE_TASK="${OPENCODE_FLEET_OPENCODE_TASK:-OpenCodeFleet OpenCode}"
 
 privoxy_task_exists() {
     [[ "$IS_WINDOWS" == "1" ]] || return 1
@@ -648,7 +694,9 @@ warp_available() {
 }
 
 warp_connected() {
-    warp_available && "$WARP_CLI" --accept-tos status 2>/dev/null | grep -q "Connected"
+    # "Disconnected" contains "Connected"; require a standalone status line.
+    warp_available && "$WARP_CLI" --accept-tos status 2>/dev/null | tr -d '\r' \
+        | grep -Eq '^[[:space:]]*(Status update:[[:space:]]*)?Connected[[:space:]]*$'
 }
 
 warp_proxy_mode() {
@@ -658,38 +706,103 @@ warp_proxy_mode() {
 LOCK_DIR="/tmp/opencode-proxy.lock.d"
 PROBING_FLAG="/tmp/opencode-proxy-probing.flag"
 
+LOCK_MAX_AGE_SECONDS=600
+LOCK_ORPHAN_AGE_SECONDS=10
+LOCK_HEARTBEAT_PID=""
+
+# Age is measured from the pid file, because a live owner refreshes it while a
+# long probe runs. The directory mtime only moves when its entries change.
+lock_age_seconds() {
+    local dir="$1" path mtime now
+    path="$dir/pid"
+    if [[ ! -f "$path" ]]; then path="$dir"; fi
+    now=$(date +%s)
+    mtime=$(stat -c %Y "$path" 2>/dev/null || stat -f %m "$path" 2>/dev/null || echo "$now")
+    echo $((now - mtime))
+}
+
+pid_alive() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 1
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+    # kill -0 fails with EPERM for a live process owned by another user; ps
+    # still proves it exists. Never evict a lock just because we cannot signal it.
+    ps -p "$pid" >/dev/null 2>&1
+}
+
+lock_is_stale() {
+    local dir="$1" holder age
+    holder=$(cat "$dir/pid" 2>/dev/null || true)
+    age=$(lock_age_seconds "$dir")
+    if [[ -n "$holder" ]]; then
+        if pid_alive "$holder"; then
+            [[ $age -ge $LOCK_MAX_AGE_SECONDS ]]
+            return
+        fi
+        return 0
+    fi
+    [[ $age -ge $LOCK_ORPHAN_AGE_SECONDS ]]
+}
+
 acquire_lock() {
     local max_wait="${1:-180}"
-    local waited=0
+    local waited=0 holder age
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-        if [[ -f "$LOCK_DIR/pid" ]]; then
-            local holder
-            holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-            if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+        if lock_is_stale "$LOCK_DIR"; then
+            # Re-check after a short settle. A concurrent waiter can reclaim and
+            # recreate the lock between our first read and our rm; the settle
+            # makes the new owner's pid/heartbeat visible before we delete it.
+            sleep 0.2
+            if lock_is_stale "$LOCK_DIR"; then
+                holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+                age=$(lock_age_seconds "$LOCK_DIR")
+                echo "  [!] Stale proxy lock (age ${age}s, holder ${holder:-none}); taking over." >&2
                 rm -rf "$LOCK_DIR" 2>/dev/null || true
-                continue
             fi
+            continue
         fi
         sleep 0.5
         waited=$((waited + 1))
         if [[ $waited -ge $((max_wait * 2)) ]]; then
-            echo "  [!] Proxy lock timed out after ${max_wait}s; taking over." >&2
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+            age=$(lock_age_seconds "$LOCK_DIR")
+            # Never evict a live holder just because our wait expired: two
+            # concurrent resets would rotate the same tunnel twice.
+            echo "  [!] Another proxy operation is still running (holder ${holder:-unknown}, age ${age}s); not taking over." >&2
+            return 1
         fi
     done
-    echo "$$" > "$LOCK_DIR/pid"
+    if ! echo "$$" > "$LOCK_DIR/pid" 2>/dev/null; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        return 1
+    fi
+    # Refresh the lease while this process lives. Probing 400 relays can legally
+    # outlive the 10-minute stale window; without a heartbeat another reset
+    # would take the lock and rotate the same tunnel twice.
+    local owner=$$
+    ( while pid_alive "$owner"; do
+          touch "$LOCK_DIR/pid" 2>/dev/null || exit 0
+          sleep 30
+      done ) &
+    LOCK_HEARTBEAT_PID=$!
     touch "$PROBING_FLAG" 2>/dev/null || true
     trap 'release_lock; echo ""; echo "[!] Interrupted by user."; exit 130' INT
     trap 'release_lock; exit 143' TERM
     trap 'release_lock' EXIT
+    return 0
 }
 
 release_lock() {
+    if [[ -n "$LOCK_HEARTBEAT_PID" ]]; then
+        kill "$LOCK_HEARTBEAT_PID" 2>/dev/null || true
+        LOCK_HEARTBEAT_PID=""
+    fi
     local holder=""
     if [[ -f "$LOCK_DIR/pid" ]]; then
         holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
     fi
-    if [[ -z "$holder" || "$holder" == "$$" ]]; then
+    # Ownership check: an orphan or another operator may own the directory now.
+    if [[ "$holder" == "$$" ]]; then
         rm -f "$PROBING_FLAG" 2>/dev/null || true
         rm -rf "$LOCK_DIR" 2>/dev/null || true
     fi
@@ -873,11 +986,16 @@ probe_model() {
         xdg_config=$(cygpath -w "$xdg_config")
         xdg_data=$(cygpath -w "$xdg_data")
     fi
-    out=$(OPENCODE_PROXY_PROBING=1 XDG_CONFIG_HOME="$xdg_config" XDG_DATA_HOME="$xdg_data" \
+    # Capture to a file, not a pipe: if the CLI is killed at the timeout and a
+    # child keeps its stdout open, a command substitution would block until that
+    # child exits and the 20s cap would not actually bound the probe.
+    local probe_log="${tmpdir}/run.log"
+    OPENCODE_PROXY_PROBING=1 XDG_CONFIG_HOME="$xdg_config" XDG_DATA_HOME="$xdg_data" \
         HTTPS_PROXY="$PRIVOXY_URL" HTTP_PROXY="$PRIVOXY_URL" ALL_PROXY="$PRIVOXY_URL" \
         NO_PROXY="localhost,127.0.0.1" \
-        timeout 20 "$OPENCODE_BIN" run --standalone -m "$model" "1+1" 2>&1) || rc=$?
-    rm -rf "$tmpdir"
+        run_with_timeout 20 "$OPENCODE_BIN" run --standalone -m "$model" "1+1" > "$probe_log" 2>&1 || rc=$?
+    out=$(cat "$probe_log" 2>/dev/null || true)
+    rm -rf "$tmpdir" 2>/dev/null || true
     if [[ $rc -ne 0 ]] && printf %s "$out" | grep -qi -E "Free usage limit reached|FreeUsageLimitError|used today.s free messages|RateLimit|QuotaExceeded|status[^0-9]*429|429 Too Many"; then
         local ra
         ra=$(printf %s "$out" | grep -oiE 'retry[-_ ]?after[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
@@ -1020,11 +1138,17 @@ restart_opencode_service() {
             taskkill //PID "$old_pid" //F >/dev/null 2>&1 || true
         fi
         "$OPENCODE_BIN" service stop >/dev/null 2>&1 || true
+        local has_task=0
         if command -v powershell.exe >/dev/null 2>&1; then
             # The runtime PID can be stale and `service stop` can no-op. Kill
             # every real service process, then let the supervisor start one.
             powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='opencode.exe'\" | Where-Object { \$_.CommandLine -match 'serve\s+--service' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >/dev/null 2>&1 || true
-            powershell.exe -NoProfile -Command "Start-ScheduledTask -TaskName 'OpenCodeFleet OpenCode'" >/dev/null 2>&1 || true
+            # Stop the supervisor before starting it: if it is sleeping in crash
+            # backoff, a plain Start-ScheduledTask is a no-op and the server
+            # would stay down for up to a minute after this reset.
+            if powershell.exe -NoProfile -Command "if (-not (Get-ScheduledTask -TaskName '${FLEET_OPENCODE_TASK}' -ErrorAction SilentlyContinue)) { exit 1 }; Stop-ScheduledTask -TaskName '${FLEET_OPENCODE_TASK}' -ErrorAction SilentlyContinue; for (\$i = 0; \$i -lt 20; \$i++) { \$task = Get-ScheduledTask -TaskName '${FLEET_OPENCODE_TASK}' -ErrorAction SilentlyContinue; if (-not \$task -or \$task.State -ne 'Running') { break }; Start-Sleep -Milliseconds 250 }; Start-ScheduledTask -TaskName '${FLEET_OPENCODE_TASK}' -ErrorAction SilentlyContinue; exit 0" >/dev/null 2>&1; then
+                has_task=1
+            fi
         fi
         for i in {1..30}; do
             if service_is_healthy; then
@@ -1032,13 +1156,18 @@ restart_opencode_service() {
             fi
             sleep 1
         done
-        "$OPENCODE_BIN" service start >/dev/null 2>&1 || true
-        for i in {1..15}; do
-            if service_is_healthy; then
-                return 0
-            fi
-            sleep 1
-        done
+        # Only a standalone install uses `service start`. When the supervisor
+        # task exists, starting the service here too can race it into a second
+        # server; leave the retry to the supervisor and the watchdog.
+        if [[ $has_task -eq 0 ]]; then
+            "$OPENCODE_BIN" service start >/dev/null 2>&1 || true
+            for i in {1..15}; do
+                if service_is_healthy; then
+                    return 0
+                fi
+                sleep 1
+            done
+        fi
         return 1
     fi
     pkill -TERM -f "opencode serve --service" >/dev/null 2>&1 || true
@@ -1050,7 +1179,7 @@ restart_opencode_service() {
         pkill -KILL -f "opencode serve --service" >/dev/null 2>&1 || true
         sleep 0.5
     fi
-    timeout 15 "$OPENCODE_BIN" service start >/dev/null 2>&1 || true
+    run_with_timeout 15 "$OPENCODE_BIN" service start >/dev/null 2>&1 || true
     for i in {1..10}; do
         if service_is_healthy; then
             return 0
@@ -1072,18 +1201,26 @@ ensure_unexhausted_ip() {
             start_privoxy >/dev/null 2>&1 || true
         fi
 
-        if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
-            echo "  [!] WARP proxy is not healthy; repairing before probe..." >&2
-            configure_warp >/dev/null 2>&1 || true
-            if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
-                echo "❌ WARP proxy is down. This is not a quota problem." >&2
-                return 2
+        if using_custom_upstream; then
+            # A fixed upstream has its own egress; repairing WARP here would
+            # churn a service that is not on the path and wait on warp=on.
+            if ! is_port_listening "${PRIVOXY_PORT}"; then
+                start_privoxy >/dev/null 2>&1 || true
             fi
-        fi
+        else
+            if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+                echo "  [!] WARP proxy is not healthy; repairing before probe..." >&2
+                configure_warp >/dev/null 2>&1 || true
+                if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+                    echo "❌ WARP proxy is down. This is not a quota problem." >&2
+                    return 2
+                fi
+            fi
 
-        # Make sure traffic is actively flowing through WARP before probing
-        if ! wait_for_warp_traffic 6; then
-            wait_for_warp_traffic 6 || true
+            # Make sure traffic is actively flowing through WARP before probing
+            if ! wait_for_warp_traffic 6; then
+                wait_for_warp_traffic 6 || true
+            fi
         fi
 
         local cur_ip
@@ -1099,7 +1236,9 @@ ensure_unexhausted_ip() {
             if [[ $rc -eq 2 ]]; then
                 # Transient MASQUE/Privoxy hiccup right after key rotation: settle and retry once
                 sleep 1
-                wait_for_warp_traffic 6 >/dev/null 2>&1 || true
+                if ! using_custom_upstream; then
+                    wait_for_warp_traffic 6 >/dev/null 2>&1 || true
+                fi
                 rc=0
                 test_ip_quota || rc=$?
                 if [[ $rc -eq 0 ]]; then
@@ -1111,9 +1250,15 @@ ensure_unexhausted_ip() {
                 net_failures=$((net_failures + 1))
                 echo "⚠️ PROXY/NETWORK FAILURE (not quota)"
                 if [[ $attempt -lt $max_attempts ]]; then
-                    echo "      Rotating to fresh Cloudflare WARP IP..."
+                    if using_custom_upstream; then
+                        echo "      Reconnecting the fixed upstream..."
+                    else
+                        echo "      Rotating to fresh Cloudflare WARP IP..."
+                    fi
                     bump_salt
-                    trigger_key_rotation || true
+                    if ! using_custom_upstream; then
+                        trigger_key_rotation || true
+                    fi
                     sleep 0.5
                     stop_privoxy || true
                     start_privoxy >/dev/null 2>&1 || true
@@ -1125,9 +1270,15 @@ ensure_unexhausted_ip() {
             fi
             echo "⚠️ EXHAUSTED for all probed free models on this IP."
             if [[ $attempt -lt $max_attempts ]]; then
-                echo "      Rotating to fresh Cloudflare WARP IP..."
+                if using_custom_upstream; then
+                    echo "      Reconnecting the fixed upstream..."
+                else
+                    echo "      Rotating to fresh Cloudflare WARP IP..."
+                fi
                 bump_salt
-                trigger_key_rotation || true
+                if ! using_custom_upstream; then
+                    trigger_key_rotation || true
+                fi
                 sleep 0.5
                 stop_privoxy || true
                 start_privoxy >/dev/null 2>&1 || true
@@ -1155,6 +1306,8 @@ ensure_unexhausted_ip() {
 # ------------------------------------------------------------------------------
 enable_proxy() {
     echo "==> Enabling OpenCode WARP Proxy..."
+    # Selecting WARP replaces any public-proxy or remote-pop upstream.
+    rm -f "$UPSTREAM_CONF" 2>/dev/null || true
     ensure_privacy_plugin
     
     echo "[1/4] Ensuring WARP proxy configuration (port ${WARP_PORT}, MASQUE protocol)..."
@@ -1173,8 +1326,10 @@ enable_proxy() {
     sync_service_env
 
     echo "[4/4] Restarting OpenCode service..."
-    restart_opencode_service || true
-    
+    if ! restart_opencode_service; then
+        echo "  [!] OpenCode did not come back within the restart window; the supervisor/watchdog will retry." >&2
+    fi
+
     sleep 1
     IP=$(get_proxy_ip)
     echo "✓ OpenCode proxy ENABLED"
@@ -1194,7 +1349,9 @@ disable_proxy() {
     clear_service_env
     
     echo "[2/2] Restarting OpenCode service..."
-    restart_opencode_service || true
+    if ! restart_opencode_service; then
+        echo "  [!] OpenCode did not come back within the restart window; the supervisor/watchdog will retry." >&2
+    fi
     
     DIRECT_IP=$(get_direct_ip)
     echo "✓ OpenCode proxy DISABLED"
@@ -1203,7 +1360,10 @@ disable_proxy() {
 
 rotate_ip() {
     local force_new_reg="${1:-false}"
-    acquire_lock 180
+    if ! acquire_lock 180; then
+        echo "❌ Another proxy operation is active; not rotating." >&2
+        return 1
+    fi
     echo "==> Rotating Cloudflare WARP IP & Telemetry Salt..."
     OLD_IP=$(get_proxy_ip)
     echo "  - Previous IP: ${OLD_IP}"
@@ -1211,8 +1371,12 @@ rotate_ip() {
     # 1. Bump rotation salt
     bump_salt
 
-    # 2. Rotate WARP key
-    trigger_key_rotation || true
+    # 2. Rotate WARP key (a fixed upstream cannot rotate; recycle it instead)
+    if using_custom_upstream; then
+        echo "  - Custom upstream selected; skipping WARP key rotation."
+    else
+        trigger_key_rotation || true
+    fi
     sleep 0.5
 
     # Drop stale Privoxy upstream connections so probes use the new WARP IP.
@@ -1252,18 +1416,26 @@ write_reset_result() {
 }
 
 reset_identity() {
-    acquire_lock 180
+    if ! acquire_lock 180; then
+        echo "❌ Another proxy operation is active; not resetting." >&2
+        return 1
+    fi
     echo "==> Performing Resilient Privacy Reset & Proxy IP Rotation..."
     ensure_privacy_plugin
     
-    # Ensure local proxy listener is up and WARP is healthy so initial status check is accurate
-    if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
-        configure_warp >/dev/null 2>&1 || true
+    # Ensure the listener is up so the initial status check is accurate. A fixed
+    # upstream does not need WARP on the path at all.
+    if ! using_custom_upstream; then
+        if ! warp_connected || ! warp_proxy_mode || ! is_port_listening "${WARP_PORT}"; then
+            configure_warp >/dev/null 2>&1 || true
+        fi
     fi
     if ! is_port_listening "${PRIVOXY_PORT}"; then
         start_privoxy >/dev/null 2>&1 || true
     fi
-    wait_for_warp_traffic 6 || true
+    if ! using_custom_upstream; then
+        wait_for_warp_traffic 6 || true
+    fi
 
     OLD_IP=$(get_proxy_ip)
     echo "[1/5] Current Egress IP: ${OLD_IP}"
@@ -1293,8 +1465,12 @@ reset_identity() {
     # one intentional restart, instead of leaving every thread dead for ~2 minutes.
     sync_service_env
 
-    echo "[3/5] Rotating Cloudflare WARP egress IP..."
-    trigger_key_rotation || true
+    if using_custom_upstream; then
+        echo "[3/5] Reconnecting the fixed proxy upstream..."
+    else
+        echo "[3/5] Rotating Cloudflare WARP egress IP..."
+        trigger_key_rotation || true
+    fi
 
     # Drop stale Privoxy upstream connections so the first probe uses the new IP.
     stop_privoxy || true
@@ -1347,23 +1523,22 @@ reset_identity() {
 }
 
 guard() {
-    # Do not race with an active rotate/reset holding the proxy lock.
-    if [[ -d "$LOCK_DIR" ]]; then
-        local holder=""
-        holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-        if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
-            return 0
-        fi
-        if [[ -z "$holder" && -z "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
-            return 0
-        fi
+    # A reset may start at any instant; take the same lease instead of doing a
+    # check-then-act. When something already owns the proxy, this pass yields and
+    # the next cron tick tries again.
+    # A cron tick must not log a warning every minute while a long reset owns
+    # the lease; yielding silently is the expected path.
+    if ! acquire_lock 3 >/dev/null 2>&1; then
+        return 0
     fi
+
+    local rc=0
 
     # 1. Keep /tmp/warp_service socket alive on macOS against daily tmp cleaner
     if [[ "$OS_TYPE" == "Darwin" && -S /tmp/warp_service ]]; then
         touch /tmp/warp_service 2>/dev/null || true
     fi
-    
+
     # 2. WARP can report "Connected" while still in full-tunnel mode. Require the
     #    proxy listener too, otherwise Privoxy has nothing to forward to.
     #    Skip when a custom upstream (e.g., public proxy list or remote-pop) is active.
@@ -1376,8 +1551,12 @@ guard() {
     # 3. Privoxy must be listening and actually egressing through its configured upstream.
     if ! start_privoxy; then
         echo "guard: proxy is not routing through upstream" >&2
-        return 1
+        rc=1
     fi
+
+    release_lock
+    trap - EXIT INT TERM
+    return $rc
 }
 
 show_status() {
@@ -1401,7 +1580,9 @@ show_status() {
     echo "--- Privoxy (Port ${PRIVOXY_PORT}) ---"
     if is_port_listening "${PRIVOXY_PORT}"; then
         echo "Privoxy: Running"
-        if proxy_is_warp; then
+        if using_custom_upstream; then
+            echo "Upstream: $(tr -d '\r\n' < "$UPSTREAM_CONF" 2>/dev/null)"
+        elif proxy_is_warp; then
             echo "WARP egress: Confirmed"
         else
             echo "WARP egress: NOT confirmed"
@@ -1475,6 +1656,9 @@ configure_title_agent() {
     if [[ -z "$title_model" ]]; then
         title_model="${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}"
     fi
+    if [[ "$IS_WINDOWS" == "1" && -z "$BUN_BIN" ]]; then
+        require_python || return 1
+    fi
     
     local updater_script='
 import sys, re
@@ -1543,6 +1727,7 @@ console.log("✓ Configured title agent in " + path);
 }
 
 backfill_session_titles() {
+    require_python || return 1
     echo "==> Backfilling titles for untitled/generic OpenCode sessions..."
     python3 -c '
 import json, subprocess, sys, time
@@ -1578,6 +1763,7 @@ for s in untitled:
 resume_sessions() {
     local target="${2:-all}"
     local db_path="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
+    require_python || return 1
     echo "==> Checking OpenCode sessions for durable auto-resume..."
 
     python3 - "$target" "$db_path" <<'PY'
@@ -1724,7 +1910,19 @@ set_upstream_proxy() {
     esac
 
     mkdir -p "$CONFIG_DIR" 2>/dev/null || true
-    printf '%s\n' "$forward_line" > "$UPSTREAM_CONF"
+    # Atomic replace: Privoxy's config is regenerated from this file and a
+    # concurrent start must never read a partial forwarder line.
+    local up_tmp="${UPSTREAM_CONF}.tmp.$$"
+    if ! printf '%s\n' "$forward_line" > "$up_tmp" 2>/dev/null; then
+        rm -f "$up_tmp" 2>/dev/null || true
+        echo "❌ Cannot write ${UPSTREAM_CONF}." >&2
+        return 1
+    fi
+    if ! mv -f "$up_tmp" "$UPSTREAM_CONF" 2>/dev/null; then
+        rm -f "$up_tmp" 2>/dev/null || true
+        echo "❌ Cannot replace ${UPSTREAM_CONF}." >&2
+        return 1
+    fi
     ensure_privoxy_conf
     stop_privoxy
     start_privoxy >/dev/null 2>&1 || true
@@ -1736,7 +1934,11 @@ set_upstream_proxy() {
 
 rotate_from_lists() {
     local sample_size="${1:-400}"
-    acquire_lock 180
+    require_python || return 1
+    if ! acquire_lock 180; then
+        echo "❌ Another proxy operation is active; not rotating from lists." >&2
+        return 1
+    fi
     echo "==> Fetching public proxy lists & probing ${sample_size} random proxies against opencode.ai..."
 
     local probe_model="${OPENCODE_PROBE_MODEL:-${REQUIRED_PROBE_MODELS[0]:-${PROBE_MODELS[0]:-opencode/deepseek-v4.1-flash-free}}}"
@@ -1846,6 +2048,9 @@ set_model() {
     if [[ -z "$new" ]]; then
         echo "Usage: $0 model <provider/model>" >&2
         return 1
+    fi
+    if [[ "$IS_WINDOWS" == "1" && -z "$BUN_BIN" ]]; then
+        require_python || return 1
     fi
     for path in \
         "${CONFIG_DIR}/opencode.json" \
@@ -2024,6 +2229,7 @@ remote_pop_on() {
         echo "❌ sing-box is not installed. Install with: brew install sing-box" >&2
         return 1
     fi
+    require_python || return 1
 
     echo "==> Finding UDP-capable non-DEL SOCKS5 relay for Remote-PoP WARP..."
     local candidates
@@ -2167,21 +2373,29 @@ PY
     return 1
 }
 
+# Run a mutating command under the same lease resets use, so a manual `on`,
+# `off`, or model switch cannot restart OpenCode in the middle of a rotation.
+run_locked() {
+    if ! acquire_lock 180; then
+        echo "❌ Another proxy operation is active; not running '$1'." >&2
+        return 1
+    fi
+    "$@"
+    local rc=$?
+    release_lock
+    trap - EXIT INT TERM
+    return $rc
+}
+
 # ------------------------------------------------------------------------------
 # Entrypoint Dispatcher
 # ------------------------------------------------------------------------------
-if [[ "${1:-}" == "--remote-pop" ]] || [[ "${2:-}" == "--remote-pop" ]]; then
-    remote_pop_on
-    exit $?
-fi
-
 case "$1" in
     on|warp)
-        rm -f "$UPSTREAM_CONF" 2>/dev/null || true
-        enable_proxy
+        run_locked enable_proxy
         ;;
     off)
-        disable_proxy
+        run_locked disable_proxy
         ;;
     rotate)
         shift
@@ -2196,13 +2410,13 @@ case "$1" in
         ;;
     upstream)
         shift
-        set_upstream_proxy "$@"
+        run_locked set_upstream_proxy "$@"
         ;;
     remote-pop|remote-warp)
         shift
         case "${1:-on}" in
-            on|start) remote_pop_on ;;
-            off|stop) remote_pop_off ;;
+            on|start) run_locked remote_pop_on ;;
+            off|stop) run_locked remote_pop_off ;;
             status)   remote_pop_status ;;
             *)        echo "Usage: opencode-proxy remote-pop {on|off|status}" >&2; exit 1 ;;
         esac
@@ -2218,7 +2432,7 @@ case "$1" in
         ;;
     test|verify|check)
         echo "==> Testing current IP quota against OpenCode..."
-        ensure_unexhausted_ip 1
+        run_locked ensure_unexhausted_ip 1
         ;;
     resume|resume-all)
         resume_sessions "$@"
@@ -2232,7 +2446,7 @@ case "$1" in
         if [[ $# -eq 0 ]]; then
             show_model
         else
-            set_model "$1"
+            run_locked set_model "$1"
         fi
         ;;
     status)

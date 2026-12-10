@@ -80,10 +80,21 @@ const TMP_ROOT = process.platform === "win32" ? os.tmpdir() : "/tmp";
 const PROBING_FLAG = path.join(TMP_ROOT, "opencode-proxy-probing.flag");
 const PROXY_LOCK_DIR = path.join(TMP_ROOT, "opencode-proxy.lock.d");
 const RESUME_LOCK_DIR = path.join(TMP_ROOT, "opencode-resume-locks");
+const UPSTREAM_CONF = path.join(process.env.XDG_CONFIG_HOME || path.join(HOME_DIR, ".config"), "opencode", "upstream.conf");
 const STATE_DIR = path.join(process.env.XDG_STATE_HOME || path.join(HOME_DIR, ".local/state"), "opencode");
 const DATA_DIR = path.join(process.env.XDG_DATA_HOME || path.join(HOME_DIR, ".local/share"), "opencode");
 const DB_PATH = path.join(DATA_DIR, "opencode.db");
 const RESET_RESULT = path.join(STATE_DIR, "reset-result.json");
+
+function hasCustomUpstream() {
+  // A fixed upstream (public proxy or remote-pop) is not WARP, so the 3.5s
+  // MASQUE keepalive would only add load to an unrelated proxy.
+  try {
+    return fs.statSync(UPSTREAM_CONF).size > 0;
+  } catch (e) {
+    return false;
+  }
+}
 
 function isProcessAlive(pid) {
   if (!pid || pid <= 0) return false;
@@ -92,6 +103,19 @@ function isProcessAlive(pid) {
     return true;
   } catch (e) {
     return e.code === "EPERM";
+  }
+}
+
+// The proxy refreshes the pid file every 30s while it owns the lock, so pid
+// mtime is the lease; the directory mtime only moves when entries change.
+function proxyLockAgeMs() {
+  try {
+    return Date.now() - fs.statSync(path.join(PROXY_LOCK_DIR, "pid")).mtimeMs;
+  } catch (e) {}
+  try {
+    return Date.now() - fs.statSync(PROXY_LOCK_DIR).mtimeMs;
+  } catch (e) {
+    return Infinity;
   }
 }
 
@@ -108,25 +132,16 @@ function isProxyLockedOrProbing() {
   if (fs.existsSync(PROXY_LOCK_DIR)) {
     if (process.platform === "win32") {
       // Git Bash writes an MSYS pid, not a Windows pid, so process.kill cannot
-      // check it. Age is the reliable signal while a reset runs.
-      try {
-        return Date.now() - fs.statSync(PROXY_LOCK_DIR).mtimeMs < 600000;
-      } catch (e) {
-        return false;
-      }
+      // check it. The refreshed lease is the reliable signal while a reset runs.
+      return proxyLockAgeMs() < 600000;
     }
     try {
       const holder = Number(fs.readFileSync(path.join(PROXY_LOCK_DIR, "pid"), "utf8").trim());
       if (holder > 0 && !isProcessAlive(holder)) return false;
-      if (!holder) {
-        const age = Date.now() - fs.statSync(PROXY_LOCK_DIR).mtimeMs;
-        if (age > 120000) return false;
-      }
+      if (!holder && proxyLockAgeMs() > 120000) return false;
     } catch (e) {
-      // No readable pid: fall back to age.
-      try {
-        if (Date.now() - fs.statSync(PROXY_LOCK_DIR).mtimeMs > 120000) return false;
-      } catch (e2) {}
+      // No readable pid: fall back to the lease age.
+      if (proxyLockAgeMs() > 120000) return false;
     }
     return true;
   }
@@ -171,16 +186,21 @@ function queryDb(fn, fallback) {
   }
 }
 
-function resetRecentlyFailed() {
+// A reset only counts as handling a failure when it finished at or after that
+// failure. Before this, a quota error that arrived seconds after a successful
+// reset was treated as already handled and then delayed by the cooldown.
+export function resetRecentlyFailed(since = 0) {
   const data = readJsonFile(RESET_RESULT);
   if (!data || data.ok !== false) return false;
-  return Date.now() - Number(data.finishedAt || 0) < RESET_FAILURE_COOLDOWN_MS;
+  const finishedAt = Number(data.finishedAt || 0);
+  return finishedAt >= since && Date.now() - finishedAt < RESET_FAILURE_COOLDOWN_MS;
 }
 
-function resetRecentlySucceeded() {
+export function resetRecentlySucceeded(since = 0) {
   const data = readJsonFile(RESET_RESULT);
   if (!data || data.ok !== true) return false;
-  return Date.now() - Number(data.finishedAt || 0) < RESET_COOLDOWN_MS;
+  const finishedAt = Number(data.finishedAt || 0);
+  return finishedAt >= since && Date.now() - finishedAt < RESET_COOLDOWN_MS;
 }
 
 // True when this chat must NOT get another resume prompt. Four reasons:
@@ -401,19 +421,24 @@ function findBash() {
   return "bash";
 }
 
-function spawnBackgroundReset(sessionID, reason) {
+function spawnBackgroundReset(sessionID, reason, failureAt = Date.now()) {
+  const lastResult = readJsonFile(RESET_RESULT);
+  const lastFinishedAt = Number(lastResult?.finishedAt || 0);
+
   // A retry burst can call this several times before the proxy creates its
-  // lock; keep one spawn per process per cooldown.
-  if (SHARED.lastResetTime && Date.now() - SHARED.lastResetTime < RESET_COOLDOWN_MS) {
+  // lock; join a reset this process just started, but only while that reset has
+  // not finished yet. A result written after this spawn means it is over.
+  if (SHARED.lastResetTime && Date.now() - SHARED.lastResetTime < RESET_COOLDOWN_MS &&
+      lastFinishedAt < SHARED.lastResetTime) {
     log(`[reset] ${sessionID}: a reset was spawned ${Math.round((Date.now() - SHARED.lastResetTime) / 1000)}s ago; joining it.`);
     return true;
   }
-  if (resetRecentlySucceeded()) {
-    log(`[reset] ${sessionID}: reset succeeded less than ${RESET_COOLDOWN_MS / 1000}s ago; reusing the fresh tunnel.`);
+  if (resetRecentlySucceeded(failureAt)) {
+    log(`[reset] ${sessionID}: a reset finished after this failure; reusing the fresh tunnel.`);
     return true;
   }
-  if (resetRecentlyFailed()) {
-    log(`[reset] ${sessionID}: reset failed recently; waiting out the cooldown before another.`);
+  if (resetRecentlyFailed(failureAt)) {
+    log(`[reset] ${sessionID}: this failure already got a failed reset; waiting out the cooldown before another.`);
     return false;
   }
   if (isProxyLockedOrProbing()) {
@@ -429,6 +454,7 @@ function spawnBackgroundReset(sessionID, reason) {
     const script = process.platform === "win32" ? proxyBin.replace(/\\/g, "/") : proxyBin;
     const runner = process.platform === "win32" ? findBash() : script;
     const args = process.platform === "win32" ? [script, "reset"] : ["reset"];
+    const spawnedAt = Date.now();
     const child = spawn(runner, args, {
       detached: true,
       stdio: "ignore",
@@ -441,8 +467,16 @@ function spawnBackgroundReset(sessionID, reason) {
       SHARED.lastResetTime = 0;
       log(`[reset] ${sessionID}: failed to start background reset: ${e.message}`);
     });
+    // A reset that exits non-zero without writing a result (lock busy, crash)
+    // must not make the next 30s of failures "join" a reset that is not there.
+    child.on("exit", (code) => {
+      if (code !== 0 && SHARED.lastResetTime === spawnedAt) {
+        const result = readJsonFile(RESET_RESULT);
+        if (Number(result?.finishedAt || 0) < spawnedAt) SHARED.lastResetTime = 0;
+      }
+    });
     child.unref();
-    SHARED.lastResetTime = Date.now();
+    SHARED.lastResetTime = spawnedAt;
     log(`[reset] ${sessionID}: spawned opencode-proxy reset in the background (${reason}). Thread will resume when the reset finishes.`);
     return true;
   } catch (e) {
@@ -478,19 +512,45 @@ function acquireResumeLock(sessionID) {
     return null;
   }
   const file = path.join(RESUME_LOCK_DIR, `${sessionID}.lock`);
+  // The token proves ownership at release time. Without it, a process whose
+  // prompt hung past the stale window could delete the lock of the process that
+  // legitimately took over, letting a third resume through.
+  const token = `${process.pid}:${crypto.randomBytes(8).toString("hex")}`;
+  const take = () => {
+    fs.writeFileSync(file, token, { flag: "wx" });
+    return { file, token };
+  };
   try {
-    fs.writeFileSync(file, String(process.pid), { flag: "wx" });
-    return file;
+    return take();
   } catch (e) {
     try {
       if (Date.now() - fs.statSync(file).mtimeMs > RESUME_COOLDOWN_MS) {
         fs.unlinkSync(file);
-        fs.writeFileSync(file, String(process.pid), { flag: "wx" });
-        return file;
+        return take();
       }
     } catch (e2) {}
     return null;
   }
+}
+
+function releaseResumeLock(lock) {
+  if (!lock) return;
+  try {
+    // Only remove the lock if it is still ours; a stale takeover may own it now.
+    if (fs.readFileSync(lock.file, "utf8") === lock.token) {
+      fs.unlinkSync(lock.file);
+    }
+  } catch (e) {}
+}
+
+function noteResumeSent(sessionID) {
+  const now = Date.now();
+  // The map is a 90-second dedupe window, not a session history; drop entries
+  // that can no longer suppress anything so a long-lived process stays bounded.
+  for (const [id, at] of SHARED.sent) {
+    if (now - at >= RESUME_COOLDOWN_MS) SHARED.sent.delete(id);
+  }
+  SHARED.sent.set(sessionID, now);
 }
 
 async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
@@ -500,8 +560,8 @@ async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
   const lastSentAt = SHARED.sent.get(sessionID) || 0;
   if ((Date.now() - lastSentAt) < RESUME_COOLDOWN_MS || SHARED.claimed.has(sessionID)) return false;
 
-  const lockFile = acquireResumeLock(sessionID);
-  if (!lockFile) return false;
+  const lock = acquireResumeLock(sessionID);
+  if (!lock) return false;
 
   SHARED.claimed.add(sessionID);
   let dispatchScheduled = false;
@@ -513,11 +573,27 @@ async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
       log(`[auto-resume] ${sessionID} is below ${MIN_MESSAGES_TO_RESUME} messages. Leaving it alone.`);
       return false;
     }
-    SHARED.sent.set(sessionID, Date.now());
+    noteResumeSent(sessionID);
     log(`[auto-resume] Sending resume for ${sessionID} (reason: ${reason}) in ${delayMs}ms`);
 
     dispatchScheduled = true;
     setTimeout(async () => {
+      // A long turn can keep prompt() pending for minutes. Keep the lock fresh
+      // so another context does not mistake it for crashed and send a second
+      // continuation. Stop refreshing after ten minutes; a genuinely wedged
+      // prompt may then be taken over.
+      const started = Date.now();
+      const heartbeat = setInterval(() => {
+        if (Date.now() - started > 10 * 60 * 1000) {
+          clearInterval(heartbeat);
+          return;
+        }
+        try {
+          const now = new Date();
+          fs.utimesSync(lock.file, now, now);
+        } catch (e) {}
+      }, 20000);
+      heartbeat?.unref?.();
       try {
         await ctx.session.prompt({ sessionID, text: RESUME_TEXT, resume: true });
         log(`[auto-resume] Dispatched resume prompt for ${sessionID}`);
@@ -525,7 +601,8 @@ async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
         SHARED.sent.delete(sessionID);
         log(`[auto-resume] Resume prompt failed for ${sessionID}: ${promptErr.message}`);
       } finally {
-        try { fs.unlinkSync(lockFile); } catch (e) {}
+        clearInterval(heartbeat);
+        releaseResumeLock(lock);
       }
     }, delayMs);
     return true;
@@ -534,9 +611,7 @@ async function resumeSession(ctx, sessionID, reason, delayMs = 1500) {
     return false;
   } finally {
     SHARED.claimed.delete(sessionID);
-    if (!dispatchScheduled) {
-      try { fs.unlinkSync(lockFile); } catch (e) {}
-    }
+    if (!dispatchScheduled) releaseResumeLock(lock);
   }
 }
 
@@ -567,6 +642,7 @@ export default {
     if (isService && !isProbing) {
       const heartbeatInterval = setInterval(() => {
         try {
+          if (hasCustomUpstream()) return;
           const req = http.request({
             host: "127.0.0.1",
             port: 8118,
@@ -744,9 +820,9 @@ export default {
           const lastErrMs = Number(row.last_err_ms || 0);
           if (!sid) continue;
           if (lastErrMs > 0 && lastGoodResetAt < lastErrMs) {
-            if (!resetRecentlySucceeded() && !resetRecentlyFailed()) {
+            if (!resetRecentlySucceeded(lastErrMs) && !resetRecentlyFailed(lastErrMs)) {
               log(`[watchdog] ${sid} failed at ${lastErrMs} after last good reset (${lastGoodResetAt}); triggering background reset.`);
-              spawnBackgroundReset(sid, "watchdog:quota-limit");
+              spawnBackgroundReset(sid, "watchdog:quota-limit", lastErrMs);
               break;
             }
             continue;

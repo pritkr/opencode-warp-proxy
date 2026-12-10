@@ -10,6 +10,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 $logFile = Join-Path $FleetLogDir 'watchdog.log'
 $script:Changes = New-Object System.Collections.Generic.List[string]
+$script:PendingPluginReload = $false
 
 function Write-WatchdogLog {
     param([string]$Message, [string]$Level = 'INFO')
@@ -35,9 +36,22 @@ function Invoke-Warp {
     return @{ ExitCode = $LASTEXITCODE; Output = $output }
 }
 
+function Test-FleetCustomUpstream {
+    # opencode-proxy upstream <url> points Privoxy somewhere other than WARP.
+    # The watchdog must not fight that choice by repairing WARP or demanding
+    # warp=on: both would restart a healthy Privoxy every cycle.
+    $conf = Join-Path $script:State.OpenCodeHome '.config\opencode\upstream.conf'
+    if (-not (Test-Path -LiteralPath $conf)) { return $false }
+    try { return ((Get-Item -LiteralPath $conf).Length -gt 0) } catch { return $false }
+}
+
 function Ensure-Warp {
     if (Test-ProxyResetActive) {
         Write-WatchdogLog 'Proxy reset is active; leaving WARP alone this cycle.'
+        return
+    }
+    if (Test-FleetCustomUpstream) {
+        # WARP is not on the egress path while a custom upstream is selected.
         return
     }
 
@@ -82,6 +96,10 @@ function Ensure-Warp {
         Invoke-Warp -Arguments @('debug', 'high-timeouts', 'enable') | Out-Null
         Invoke-Warp -Arguments @('connect') | Out-Null
         if (-not (Wait-FleetTcpPort -Port $FleetWarpPort -TimeoutSeconds 20)) {
+            if (Test-ProxyResetActive) {
+                Write-WatchdogLog 'A proxy reset started during the WARP repair; leaving it alone this cycle.'
+                return
+            }
             Add-Change "WARP proxy port $FleetWarpPort is still closed; restarting the WARP service."
             Restart-Service -Name $warp.Name -Force -ErrorAction SilentlyContinue
             Start-Sleep -Seconds 5
@@ -113,6 +131,10 @@ function Ensure-Privoxy {
     }
 
     if (-not (Wait-FleetTcpPort -Port $FleetProxyPort -TimeoutSeconds 15)) {
+        if (Test-ProxyResetActive) {
+            Write-WatchdogLog 'A proxy reset started during the Privoxy check; leaving it alone this cycle.'
+            return
+        }
         Add-Change "Privoxy port $FleetProxyPort is closed; restarting the Privoxy task."
         Stop-ScheduledTask -TaskName $FleetPrivoxyTask -ErrorAction SilentlyContinue
         Wait-FleetTaskIdle -Name $FleetPrivoxyTask -TimeoutSeconds 10 | Out-Null
@@ -124,17 +146,32 @@ function Ensure-Privoxy {
         }
     }
 
+    $customUpstream = Test-FleetCustomUpstream
     $trace = Get-FleetHttpText -Url 'https://cloudflare.com/cdn-cgi/trace' -Proxy ('http://127.0.0.1:{0}' -f $FleetProxyPort) -TimeoutSec 6
-    if (-not $trace -or $trace -notmatch 'warp=on') {
-        Add-Change 'Privoxy is listening but not routing through WARP; restarting it.'
+    $routingOk = if ($customUpstream) { $trace -match 'ip=' } else { $trace -match 'warp=on' }
+    if (-not $trace -or -not $routingOk) {
+        if (Test-ProxyResetActive) {
+            Write-WatchdogLog 'A proxy reset started during the Privoxy trace; leaving it alone this cycle.'
+            return
+        }
+        if ($customUpstream) {
+            Add-Change 'Privoxy is listening but not reaching the custom upstream; restarting it.'
+        } else {
+            Add-Change 'Privoxy is listening but not routing through WARP; restarting it.'
+        }
         Stop-ScheduledTask -TaskName $FleetPrivoxyTask -ErrorAction SilentlyContinue
         Wait-FleetTaskIdle -Name $FleetPrivoxyTask -TimeoutSeconds 10 | Out-Null
         Get-Process -Name 'privoxy' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-ScheduledTask -TaskName $FleetPrivoxyTask -ErrorAction SilentlyContinue
         Wait-FleetTcpPort -Port $FleetProxyPort -TimeoutSeconds 15 | Out-Null
         $trace = Get-FleetHttpText -Url 'https://cloudflare.com/cdn-cgi/trace' -Proxy ('http://127.0.0.1:{0}' -f $FleetProxyPort) -TimeoutSec 6
-        if (-not $trace -or $trace -notmatch 'warp=on') {
-            Write-WatchdogLog 'Privoxy still does not report warp=on.' 'ERROR'
+        $routingOk = if ($customUpstream) { $trace -match 'ip=' } else { $trace -match 'warp=on' }
+        if (-not $trace -or -not $routingOk) {
+            if ($customUpstream) {
+                Write-WatchdogLog 'Privoxy still cannot reach the custom upstream.' 'ERROR'
+            } else {
+                Write-WatchdogLog 'Privoxy still does not report warp=on.' 'ERROR'
+            }
         }
     }
 }
@@ -146,15 +183,21 @@ function Test-ProxyResetActive {
     if (-not (Test-Path -LiteralPath $lock) -and -not (Test-Path -LiteralPath $flag)) {
         return $false
     }
-    $newest = $null
-    foreach ($path in @($lock, $flag)) {
-        if (Test-Path -LiteralPath $path) {
-            $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
-            if ($item -and (-not $newest -or $item.LastWriteTime -gt $newest)) { $newest = $item.LastWriteTime }
-        }
+    # The proxy lock is authoritative while a reset runs (10 min ceiling, shared
+    # with the plugin). The pid file is the heartbeat; the directory mtime stops
+    # moving after creation, so a long but healthy reset must be judged by the
+    # pid file. The probe flag is only a hint and ages out much sooner.
+    if (Test-Path -LiteralPath $lock) {
+        $lease = Join-Path $lock 'pid'
+        if (-not (Test-Path -LiteralPath $lease)) { $lease = $lock }
+        $item = Get-Item -LiteralPath $lease -ErrorAction SilentlyContinue
+        if ($item -and ((Get-Date) - $item.LastWriteTime).TotalMinutes -lt 10) { return $true }
     }
-    if (-not $newest) { return $false }
-    return ((Get-Date) - $newest).TotalMinutes -lt 10
+    if (Test-Path -LiteralPath $flag) {
+        $item = Get-Item -LiteralPath $flag -ErrorAction SilentlyContinue
+        if ($item -and ((Get-Date) - $item.LastWriteTime).TotalMinutes -lt 2) { return $true }
+    }
+    return $false
 }
 
 function Ensure-OpenCode {
@@ -180,6 +223,14 @@ function Ensure-OpenCode {
         if (Test-FleetOpenCodeHealth -State $script:State) { return }
     }
 
+    if (Test-ProxyResetActive) {
+        Write-WatchdogLog 'A proxy reset started during the OpenCode check; leaving it alone this cycle.'
+        return
+    }
+    # A server that was just started can fail the first /api/info probe while it
+    # binds. Re-check once before recycling a process that is still coming up.
+    Start-Sleep -Seconds 3
+    if (Test-FleetOpenCodeHealth -State $script:State) { return }
     Add-Change 'OpenCode health check failed; recycling the server process.'
     Stop-FleetProcessByCommandLine -Pattern 'serve\s+--service'
     Start-Sleep -Seconds 2
@@ -205,7 +256,11 @@ function Restore-FleetFiles {
         Copy-FleetFile -Source $pluginPayload -Destination $pluginTarget | Out-Null
         Grant-FleetUsers -Path $pluginTarget -Access Read
         Add-Change 'Restored privacy-shield.js from the protected payload.'
-        if (-not (Test-ProxyResetActive)) {
+        if (Test-ProxyResetActive) {
+            # Do not fight a reset that is restarting OpenCode; remember to load
+            # the restored plugin once the reset lock has cleared.
+            $script:PendingPluginReload = $true
+        } else {
             Stop-FleetProcessByCommandLine -Pattern 'serve\s+--service'
         }
     }
@@ -246,8 +301,23 @@ function Ensure-Cloudflared {
         return
     }
     Add-Change 'Cloudflared service is missing; reinstalling it from the stored token.'
-    & $cloudflared service install $token 2>&1 | Out-Null
-    Start-Sleep -Seconds 3
+    $outLog = Join-Path $FleetLogDir 'cloudflared-install.out.log'
+    $errLog = Join-Path $FleetLogDir 'cloudflared-install.err.log'
+    $installProcess = $null
+    try {
+        $installProcess = Start-Process -FilePath $cloudflared -ArgumentList @('service', 'install', $token) `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    } catch {
+        Write-WatchdogLog "Could not start cloudflared service install: $($_.Exception.Message)" 'ERROR'
+    }
+    if ($installProcess) {
+        # A wedged installer must not stop the watchdog from healing everything
+        # else; give it two minutes, then fall through to the service check.
+        if (-not (Wait-FleetProcessExit -Process $installProcess -TimeoutSeconds 120)) {
+            Write-WatchdogLog 'cloudflared service install timed out; the next cycle will retry.' 'WARN'
+        }
+    }
+    Start-Sleep -Milliseconds 500
     Start-Service -Name 'Cloudflared' -ErrorAction SilentlyContinue
 }
 
@@ -271,6 +341,11 @@ function Invoke-Heal {
     # Restore payload files before the health check so a replaced plugin or
     # proxy is picked up and the server is restarted in the same cycle.
     Restore-FleetFiles
+    if ($script:PendingPluginReload -and -not (Test-ProxyResetActive)) {
+        Add-Change 'Applying the restored privacy plugin now that the reset has finished.'
+        Stop-FleetProcessByCommandLine -Pattern 'serve\s+--service'
+        $script:PendingPluginReload = $false
+    }
     Ensure-OpenCode
     Ensure-Cloudflared
     Ensure-Ssh
@@ -297,14 +372,30 @@ try {
 
     $script:State = Get-FleetState -Path $ConfigPath
     if (-not $script:State) {
-        Write-WatchdogLog "State file not found: $ConfigPath" 'ERROR'
+        Write-WatchdogLog "State file is missing or unreadable: $ConfigPath" 'ERROR'
         exit 1
     }
+    if ([long]$script:State.LogMaxBytes -gt 0) { $FleetLogMaxBytes = [long]$script:State.LogMaxBytes }
 
     $interval = [int]$script:State.WatchdogIntervalSeconds
     if ($interval -lt 30) { $interval = 30 }
+    $stateMissing = $false
 
     while ($true) {
+        # Re-read the state every cycle so a bootstrap that changed a path or the
+        # interval is picked up without bouncing this task.
+        $fresh = Get-FleetState -Path $ConfigPath
+        if ($fresh) {
+            $script:State = $fresh
+            $stateMissing = $false
+            if ([long]$script:State.LogMaxBytes -gt 0) { $FleetLogMaxBytes = [long]$script:State.LogMaxBytes }
+            $reloadedInterval = [int]$script:State.WatchdogIntervalSeconds
+            if ($reloadedInterval -lt 30) { $reloadedInterval = 30 }
+            $interval = $reloadedInterval
+        } elseif (-not $stateMissing) {
+            Write-WatchdogLog 'State file disappeared or is unreadable; using the last known state until it returns.' 'ERROR'
+            $stateMissing = $true
+        }
         try {
             Invoke-Heal
         } catch {

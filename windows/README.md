@@ -73,10 +73,11 @@ The first run is still bounded by the winget downloads (roughly 300-400 MB), but
 - Up to four missing winget packages install at once (two on a 1-2 vCPU machine). Any package that does not land (MSI contention, source refresh) is retried sequentially, so the worst case is the old serial behavior.
 - `Add-WindowsCapability` for OpenSSH runs in a hidden child process alongside winget; the SSH config step runs after the winget phase and retries inline if the background install failed.
 - The cloudflared service install runs in a hidden child while WARP reconnects. A healthy, already-installed tunnel stays on the fast path.
-- Scheduled tasks carry a definition hash in their description. An unchanged re-run neither stops nor re-registers them, so Privoxy, OpenCode, and the watchdog keep running through a repair run.
+- Scheduled tasks carry a definition hash in their description, and the hash includes the script content. An unchanged re-run neither stops nor re-registers them, so Privoxy, OpenCode, and the watchdog keep running through a repair run; a changed supervisor or watchdog script re-registers only that task so the new code actually takes over.
 - Unchanged `service.json`, `privoxy.conf`, `sshd_config`, and `authorized_keys` are not rewritten, and their ACL work is skipped.
 - Parallel winget output is written to `winget-<package>.out.log` / `.err.log`; the background SSH and tunnel logs are `ssh-install.*.log` and `bootstrap-tunnel.*.log`.
-- Background waits are bounded: 10 minutes for the OpenSSH component and 5 minutes for the tunnel install. A stalled child is stopped and the same step is retried inline, so bootstrap cannot hang forever unattended.
+- Background waits are bounded: 15 minutes per winget package, 10 minutes for the OpenSSH component, and 5 minutes for the tunnel install. A stalled child is stopped and retried (winget retries sequentially), so bootstrap cannot hang forever unattended.
+- The Privoxy and OpenCode supervisors back off on repeated crashes (5s doubling to 60s) and reset the delay after a run that stayed up, so a persistent startup failure cannot spin.
 
 ## What bootstrap does
 
@@ -109,6 +110,8 @@ opencode-proxy model opencode/deepseek-v4.1-flash-free
 ```
 
 `opencode-proxy test` probes the current WARP egress IP against the free models. `reset` rotates the WARP key, verifies quota, restarts OpenCode once, and writes `reset-result.json` for the plugin and watchdog.
+
+To use a fixed upstream instead of WARP, run `opencode-proxy upstream socks5://host:port` (or `http://host:port`). The watchdog and `verify.ps1` then check reachability rather than `warp=on`, and a reset skips WARP key rotation because a fixed egress cannot rotate. Return to WARP with `opencode-proxy upstream warp`.
 
 Logs are in `C:\ProgramData\OpenCodeFleet\logs`:
 
@@ -253,7 +256,11 @@ Packages installed by winget are left in place. The script prints the uninstall 
 
 **OpenCode has no auth on a new machine.** Run `opencode auth login` as the same user, then restart the `OpenCodeFleet OpenCode` task.
 
-**`opencode-proxy` commands.** `status`, `test`, `on`, `off`, `reset`, `model`, and `guard` are supported on Windows without Python. The legacy `lists`, `resume`, and `titles` commands still use Python and are not part of the Windows bundle; the plugin performs auto-resume itself.
+**`opencode-proxy` commands.** `status`, `test`, `on`, `off`, `reset`, `model`, and `guard` are supported on Windows without Python. The legacy `lists`, `resume`, and `titles` commands still embed Python and print a clear error unless `PYTHON_BIN` points at a native Python 3; they are not part of the Windows bundle, and the plugin performs auto-resume itself. Mutating commands (`on`, `off`, `upstream`, `model`, `test`, and `guard`) take the same lease as a reset, so a manual command cannot restart OpenCode in the middle of a rotation.
+
+**Custom upstream reports a failed `warp=on` probe.** That is expected: `upstream.conf` selects a fixed egress, so WARP is not on the path. The watchdog and `verify.ps1` treat this as healthy when the proxy trace returns an IP. A reset cannot change a fixed upstream's IP; it reports incomplete when every free model is exhausted on that egress. Run `opencode-proxy upstream warp` to return to WARP.
+
+**Validation before deployment.** From the repository root, `bash tests/state-machines.test.sh` exercises lock takeover, lease freshness, owner-only release, and WARP status parsing against the real functions, and `bun test tests/privacy-reset.test.js` covers reset-result freshness and cooldowns. PowerShell files are parse-checked without executing them: `pwsh tests/parse-powershell.ps1` (pass `-Path <dir>` to check another tree).
 
 ## File layout
 

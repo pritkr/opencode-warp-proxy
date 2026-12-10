@@ -134,10 +134,36 @@ function Get-FleetConfig {
     }
 
     if ($Path -and (Test-Path -LiteralPath $Path)) {
-        $json = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        try {
+            $json = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        } catch {
+            throw "Could not parse config '$Path': $($_.Exception.Message)"
+        }
         foreach ($property in $json.PSObject.Properties) {
+            if (-not $defaults.Contains($property.Name)) {
+                throw "Unknown fleet config key '$($property.Name)' in '$Path'."
+            }
             $defaults[$property.Name] = $property.Value
         }
+    }
+
+    # Normalize types once so a quoted "false" or "4096" cannot silently become
+    # a truthy boolean or a string that breaks later casts.
+    try {
+        foreach ($key in @('MachineName', 'OpenCodeHostname', 'OpenCodeUser', 'OpenCodeHome',
+                'SshListenAddress', 'SshAuthorizedKeysFile', 'TunnelHostname', 'SshHostname', 'TunnelTokenFile')) {
+            $defaults[$key] = [string]$defaults[$key]
+        }
+        $defaults['OpenCodePort'] = [int]$defaults['OpenCodePort']
+        $defaults['WatchdogIntervalSeconds'] = [int]$defaults['WatchdogIntervalSeconds']
+        $defaults['LogMaxBytes'] = [long]$defaults['LogMaxBytes']
+        foreach ($key in @('EnableSsh', 'EnableTunnel')) {
+            if ($defaults[$key] -isnot [bool]) {
+                $defaults[$key] = [System.Convert]::ToBoolean($defaults[$key])
+            }
+        }
+    } catch {
+        throw "Invalid fleet config value in '$Path': $($_.Exception.Message)"
     }
 
     return [pscustomobject]$defaults
@@ -148,8 +174,14 @@ function Get-FleetState {
     if (-not (Test-Path -LiteralPath $Path)) {
         return $null
     }
-    $state = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    return $state
+    # A half-written or corrupted state file must read as "missing" so every
+    # caller (supervisor, watchdog, verify) takes its recovery path instead of
+    # crashing on a parse error.
+    try {
+        return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
 }
 
 function Write-FleetText {
@@ -181,8 +213,15 @@ function Write-FleetJson {
         [Parameter(Mandatory = $true)]$Object,
         [int]$Depth = 20
     )
-    $json = $Object | ConvertTo-Json -Depth $Depth
-    Write-FleetText -Path $Path -Text ($json + "`n")
+    $json = ($Object | ConvertTo-Json -Depth $Depth) + "`n"
+    if (Test-Path -LiteralPath $Path) {
+        try {
+            if ([System.IO.File]::ReadAllText($Path) -ceq $json) { return $false }
+        } catch {
+        }
+    }
+    Write-FleetText -Path $Path -Text $json
+    return $true
 }
 
 function Get-FleetSha256 {
@@ -400,17 +439,32 @@ function Install-FleetWingetPackageSet {
                 continue
             }
             $running[$process.Id] = [pscustomobject]@{
-                Package = $package
-                Process = $process
-                OutLog  = $outLog
-                ErrLog  = $errLog
+                Package   = $package
+                Process   = $process
+                OutLog    = $outLog
+                ErrLog    = $errLog
+                StartedAt = Get-Date
             }
         }
 
         Start-Sleep -Milliseconds 500
         foreach ($id in @($running.Keys)) {
             $item = $running[$id]
-            if (-not $item.Process.HasExited) { continue }
+            if (-not $item.Process.HasExited) {
+                # A wedged MSI/network download must not stall an unattended
+                # bootstrap forever; kill it and let the sequential retry decide.
+                if (((Get-Date) - $item.StartedAt).TotalSeconds -lt 900) { continue }
+                $running.Remove($id)
+                Write-FleetLog ("winget timed out for {0} ({1}); stopping it and queuing a sequential retry." -f
+                    $item.Package.Name, $item.Package.Id) 'WARN'
+                try {
+                    & taskkill.exe /PID $item.Process.Id /T /F 2>&1 | Out-Null
+                } catch {
+                }
+                try { if (-not $item.Process.HasExited) { $item.Process.Kill() } } catch { }
+                [void]$failed.Add($item.Package)
+                continue
+            }
             $exitCode = $item.Process.ExitCode
             $running.Remove($id)
             if ($exitCode -eq 0 -or (Test-FleetWingetPackage -Id $item.Package.Id -Winget $winget)) {
@@ -460,9 +514,24 @@ function Enable-FleetTunnel {
 
     $tokenHash = Get-FleetSha256Text -Text $Token
     $service = Get-Service -Name 'Cloudflared' -ErrorAction SilentlyContinue
-    if ($service -and $service.Status -eq 'Running' -and $PreviousTokenHash -and $PreviousTokenHash -eq $tokenHash) {
-        Write-FleetLog 'cloudflared is already running with the current tunnel token.' 'OK' -LogFile $LogFile
-        return $true
+    if ($service -and $PreviousTokenHash -and $PreviousTokenHash -eq $tokenHash) {
+        # The service already stores this token. A stopped service only needs a
+        # start, not an uninstall/reinstall cycle that briefly drops the tunnel.
+        if ($service.Status -ne 'Running') {
+            Write-FleetLog 'Starting the existing cloudflared service (token unchanged)...'
+            Start-Service -Name 'Cloudflared' -ErrorAction SilentlyContinue
+            $deadline = (Get-Date).AddSeconds(15)
+            do {
+                Start-Sleep -Milliseconds 500
+                $service = Get-Service -Name 'Cloudflared' -ErrorAction SilentlyContinue
+                if ($service -and $service.Status -eq 'Running') { break }
+            } while ((Get-Date) -lt $deadline)
+        }
+        if ($service -and $service.Status -eq 'Running') {
+            Write-FleetLog 'cloudflared is already installed with the current tunnel token.' 'OK' -LogFile $LogFile
+            return $true
+        }
+        Write-FleetLog 'cloudflared has the current token but did not start; reinstalling it.' 'WARN' -LogFile $LogFile
     }
 
     if ($service) {
@@ -644,7 +713,9 @@ function Wait-FleetProcessExit {
         if ($Process.HasExited) { return $true }
         if ($Process.WaitForExit([Math]::Max(1, $TimeoutSeconds) * 1000)) { return $true }
     } catch {
-        return $true
+        # A broken/terminated process object must not be reported as a clean
+        # exit; callers read ExitCode only after a true result.
+        try { return [bool]$Process.HasExited } catch { return $false }
     }
     Write-FleetLog ("Process {0} did not exit within {1}s; stopping it." -f $Process.Id, $TimeoutSeconds) 'WARN'
     $previous = $ErrorActionPreference

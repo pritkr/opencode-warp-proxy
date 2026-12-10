@@ -104,7 +104,7 @@ if ($state) {
                     $property = $svc.env.PSObject.Properties[$key]
                     if ($property) { $svc.env.PSObject.Properties.Remove($key) }
                 }
-                Write-FleetJson -Path $serviceConfigPath -Object $svc
+                [void](Write-FleetJson -Path $serviceConfigPath -Object $svc)
                 Set-FleetPrivateAcl -Path $serviceConfigPath
                 Write-Host 'Cleared proxy environment from the OpenCode service config.' -ForegroundColor Green
             }

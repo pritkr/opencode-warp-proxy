@@ -14,17 +14,19 @@ function Write-PrivoxyLog {
 }
 
 $lastStateError = $false
+$restartDelay = 5
 while ($true) {
     $state = Get-FleetState -Path $ConfigPath
     if (-not $state) {
         if (-not $lastStateError) {
-            Write-PrivoxyLog "State file not found: $ConfigPath" 'ERROR'
+            Write-PrivoxyLog "State file is missing or unreadable: $ConfigPath" 'ERROR'
             $lastStateError = $true
         }
         Start-Sleep -Seconds 60
         continue
     }
     $lastStateError = $false
+    if ([long]$state.LogMaxBytes -gt 0) { $FleetLogMaxBytes = [long]$state.LogMaxBytes }
 
     $privoxy = [string]$state.PrivoxyExe
     $config = [string]$state.PrivoxyConf
@@ -45,11 +47,15 @@ while ($true) {
     }
 
     Write-PrivoxyLog "Starting Privoxy with $config"
+    $startedAt = Get-Date
     try {
         & $privoxy $config
-        Write-PrivoxyLog "Privoxy exited; restarting in 5 seconds." 'WARN'
+        Write-PrivoxyLog 'Privoxy exited.' 'WARN'
     } catch {
         Write-PrivoxyLog "Privoxy failed to start: $($_.Exception.Message)" 'ERROR'
     }
-    Start-Sleep -Seconds 5
+    $ranFor = ((Get-Date) - $startedAt).TotalSeconds
+    if ($ranFor -ge 60) { $restartDelay = 5 } else { $restartDelay = [Math]::Min(60, $restartDelay * 2) }
+    Write-PrivoxyLog "Restarting in $restartDelay seconds."
+    Start-Sleep -Seconds $restartDelay
 }

@@ -72,9 +72,18 @@ if ($state.BunExe -and (Test-Path -LiteralPath $state.BunExe)) {
     Add-Result -Name 'Bun' -Status 'FAIL' -Detail 'bun.exe not found'
 }
 
+# opencode-proxy upstream <url> intentionally puts Privoxy on a fixed egress.
+# WARP and warp=on are not requirements in that mode, so report them as INFO
+# instead of failing a machine whose proxy is working exactly as configured.
+$upstreamConf = Join-Path $state.OpenCodeHome '.config\opencode\upstream.conf'
+$customUpstream = (Test-Path -LiteralPath $upstreamConf) -and ((Get-Item -LiteralPath $upstreamConf).Length -gt 0)
+$upstreamDetail = if ($customUpstream) { 'custom upstream active' } else { 'not running' }
+
 $warpService = Get-Service -Name 'CloudflareWARP', 'warp-svc' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($warpService -and $warpService.Status -eq 'Running') {
     Add-Result -Name 'WARP service' -Status 'PASS' -Detail $warpService.Name
+} elseif ($customUpstream) {
+    Add-Result -Name 'WARP service' -Status 'INFO' -Detail $upstreamDetail
 } else {
     Add-Result -Name 'WARP service' -Status 'FAIL' -Detail 'not running'
 }
@@ -84,15 +93,21 @@ if ($state.WarpCli -and (Test-Path -LiteralPath $state.WarpCli)) {
     # "Disconnected" also contains "connected"; require a standalone status line.
     if ($warpStatus -match '(?im)^\s*(?:Status update:\s*)?Connected\s*$') {
         Add-Result -Name 'WARP status' -Status 'PASS' -Detail 'connected'
+    } elseif ($customUpstream) {
+        Add-Result -Name 'WARP status' -Status 'INFO' -Detail $upstreamDetail
     } else {
         Add-Result -Name 'WARP status' -Status 'FAIL' -Detail ($warpStatus.Trim() -replace "`r?`n", ' ')
     }
+} elseif ($customUpstream) {
+    Add-Result -Name 'WARP CLI' -Status 'INFO' -Detail $upstreamDetail
 } else {
     Add-Result -Name 'WARP CLI' -Status 'FAIL' -Detail 'warp-cli.exe not found'
 }
 
 if (Test-FleetTcpPort -Port $FleetWarpPort) {
     Add-Result -Name 'WARP SOCKS5' -Status 'PASS' -Detail "127.0.0.1:$FleetWarpPort"
+} elseif ($customUpstream) {
+    Add-Result -Name 'WARP SOCKS5' -Status 'INFO' -Detail $upstreamDetail
 } else {
     Add-Result -Name 'WARP SOCKS5' -Status 'FAIL' -Detail "port $FleetWarpPort is closed"
 }
@@ -112,9 +127,15 @@ if (Test-FleetTcpPort -Port $FleetProxyPort) {
 }
 
 $trace = Get-FleetHttpText -Url 'https://cloudflare.com/cdn-cgi/trace' -Proxy ('http://127.0.0.1:{0}' -f $FleetProxyPort) -TimeoutSec 8
-if ($trace -and $trace -match 'warp=on') {
-    $exitIp = ($trace -split "`n" | Where-Object { $_ -like 'ip=*' } | Select-Object -First 1)
-    Add-Result -Name 'Proxy egress' -Status 'PASS' -Detail ("warp=on {0}" -f $exitIp)
+$traceIp = ($trace -split "`n" | Where-Object { $_ -like 'ip=*' } | Select-Object -First 1)
+if ($customUpstream) {
+    if ($trace -and $trace -match 'ip=') {
+        Add-Result -Name 'Proxy egress' -Status 'PASS' -Detail ("custom upstream {0}" -f $traceIp)
+    } else {
+        Add-Result -Name 'Proxy egress' -Status 'FAIL' -Detail 'custom upstream is not reachable through Privoxy'
+    }
+} elseif ($trace -and $trace -match 'warp=on') {
+    Add-Result -Name 'Proxy egress' -Status 'PASS' -Detail ("warp=on {0}" -f $traceIp)
 } else {
     Add-Result -Name 'Proxy egress' -Status 'FAIL' -Detail 'no warp=on trace through Privoxy'
 }

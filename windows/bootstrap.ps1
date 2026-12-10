@@ -125,7 +125,13 @@ function Invoke-FleetWarpSetup {
     }
 
     Write-FleetLog 'Configuring Cloudflare WARP in proxy mode...'
-    Invoke-FleetWarpCli -WarpCli $WarpCli -Arguments @('registration', 'new') | Out-Null
+    # Re-register only when the client has no registration. `registration new`
+    # on an already-registered client can replace the device identity; a plain
+    # disconnect/reconnect is enough for a stale connection.
+    $unregistered = $status.Output -match '(?i)registration (missing|not found)|not registered|unregistered' -or $settings.ExitCode -ne 0
+    if ($unregistered) {
+        Invoke-FleetWarpCli -WarpCli $WarpCli -Arguments @('registration', 'new') | Out-Null
+    }
     Invoke-FleetWarpCli -WarpCli $WarpCli -Arguments @('disconnect') | Out-Null
     Start-Sleep -Milliseconds 300
     Invoke-FleetWarpCli -WarpCli $WarpCli -Arguments @('mode', 'proxy') | Out-Null
@@ -271,7 +277,7 @@ function Set-FleetOpenCodeServiceConfig {
     if ($changed) {
         # Avoid touching the file (and re-running icacls) on an unchanged
         # re-run; some service supervisors watch this file.
-        Write-FleetJson -Path $servicePath -Object $svc
+        [void](Write-FleetJson -Path $servicePath -Object $svc)
         Set-FleetPrivateAcl -Path $servicePath
         Write-FleetLog "Wrote OpenCode service config: $servicePath" 'OK' -LogFile $bootstrapLog
     } else {
@@ -283,6 +289,7 @@ function Set-FleetOpenCodeServiceConfig {
 function Install-FleetOpenCodeFallback {
     param([string]$UserHome)
     Write-FleetLog 'Falling back to the official OpenCode installer...' 'WARN' -LogFile $bootstrapLog
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $installer = Invoke-RestMethod -Uri 'https://opencode.ai/install.ps1' -UseBasicParsing
     Invoke-Expression $installer
     return Resolve-FleetOpenCode -UserHome $UserHome
@@ -421,13 +428,17 @@ function Update-FleetUserPath {
     foreach ($path in $Paths) {
         if ($path -and ($parts -notcontains $path)) { $parts += $path }
     }
-    [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
-    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + ($parts -join ';')
+    $newPath = $parts -join ';'
+    if ($current -cne $newPath) {
+        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    }
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + $newPath
 }
 
 
 try {
     $script:Config = Get-FleetConfig -Path $ConfigPath
+    if ([long]$script:Config.LogMaxBytes -gt 0) { $FleetLogMaxBytes = [long]$script:Config.LogMaxBytes }
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
         Write-FleetLog "Config not found at $ConfigPath; using defaults. Copy fleet.example.json to fleet.json for per-machine settings." 'WARN' -LogFile $bootstrapLog
     }
@@ -698,7 +709,7 @@ try {
         TunnelTokenFile         = $storedToken
         TunnelTokenHash         = $tokenHash
         WatchdogIntervalSeconds = [int]$script:Config.WatchdogIntervalSeconds
-        LogMaxBytes             = [int]$script:Config.LogMaxBytes
+        LogMaxBytes             = [long]$script:Config.LogMaxBytes
         FleetRoot               = $FleetRoot
         BinDir                  = $FleetBin
         PayloadDir              = $FleetPayload
@@ -706,10 +717,12 @@ try {
         LogDir                  = $FleetLogDir
         StatePath               = $FleetStatePath
     }
-    Write-FleetJson -Path $FleetStatePath -Object $state
-    Write-FleetJson -Path $FleetConfigPath -Object $script:Config
+    [void](Write-FleetJson -Path $FleetStatePath -Object $state)
+    # Repair ACLs even when the content is unchanged, so a re-run heals a state
+    # file whose permissions were lost. It is a single icacls pass, not a write.
     Set-FleetPrivateAcl -Path $FleetStatePath
     Grant-FleetUsers -Path $FleetStatePath -Access Read
+    [void](Write-FleetJson -Path $FleetConfigPath -Object $script:Config)
 
     # The cloudflared service install talks to the Cloudflare edge; overlap it
     # with WARP's reconnect instead of paying for both in series. Only spawn a
@@ -724,7 +737,7 @@ try {
 $ErrorActionPreference = 'Stop'
 . $env:OCF_COMMON
 try {
-    $ok = Enable-FleetTunnel -Cloudflared $env:OCF_CLOUDFLARED -Token $env:OCF_TUNNEL_TOKEN -PreviousTokenHash '' -LogFile $env:OCF_LOG
+    $ok = Enable-FleetTunnel -Cloudflared $env:OCF_CLOUDFLARED -Token $env:OCF_TUNNEL_TOKEN -PreviousTokenHash $env:OCF_PREVIOUS_TOKEN_HASH -LogFile $env:OCF_LOG
     if ($ok) { exit 0 }
     exit 1
 } catch {
@@ -735,6 +748,7 @@ try {
             $env:OCF_COMMON = Join-Path $FleetBin 'lib\common.ps1'
             $env:OCF_CLOUDFLARED = $cloudflared
             $env:OCF_TUNNEL_TOKEN = $token
+            $env:OCF_PREVIOUS_TOKEN_HASH = [string]$previousTokenHash
             $env:OCF_LOG = Join-Path $FleetLogDir 'bootstrap-tunnel.log'
             try {
                 $tunnelProcess = Start-FleetBackgroundPowerShell -Script $tunnelChild `
@@ -745,7 +759,8 @@ try {
                 Write-FleetLog "Could not start the background tunnel install ($($_.Exception.Message)); it will run inline after WARP." 'WARN' -LogFile $bootstrapLog
                 $tunnelProcess = $null
             } finally {
-                Remove-Item Env:\OCF_COMMON, Env:\OCF_CLOUDFLARED, Env:\OCF_TUNNEL_TOKEN, Env:\OCF_LOG -ErrorAction SilentlyContinue
+                Remove-Item Env:\OCF_COMMON, Env:\OCF_CLOUDFLARED, Env:\OCF_TUNNEL_TOKEN,
+                    Env:\OCF_PREVIOUS_TOKEN_HASH, Env:\OCF_LOG -ErrorAction SilentlyContinue
             }
         }
     }

@@ -12,13 +12,16 @@ $ErrorActionPreference = 'Stop'
 
 # Bump this when the task action, trigger, principal or settings change; it is
 # folded into the task description so an unchanged re-run can leave a healthy
-# task (and its running supervisor) alone instead of bouncing it.
-$TaskDefinitionVersion = 4
+# task (and its running supervisor) alone instead of bouncing it. The script
+# content hash is part of the same signature, so a code update re-registers the
+# task and the new supervisor/watchdog code actually starts.
+$TaskDefinitionVersion = 5
 
 $state = Get-FleetState -Path $ConfigPath
 if (-not $state) {
-    throw "State file not found: $ConfigPath. Run bootstrap.ps1 first."
+    throw "State file is missing or unreadable: $ConfigPath. Run bootstrap.ps1 first."
 }
+if ([long]$state.LogMaxBytes -gt 0) { $FleetLogMaxBytes = [long]$state.LogMaxBytes }
 
 $user = [string]$state.OpenCodeUser
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -64,15 +67,21 @@ function Register-FleetTask {
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)]$Action,
         [Parameter(Mandatory = $true)][string]$Description,
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
         [switch]$AsSystem
     )
 
-    # The description carries a hash of everything that defines the task. If it
-    # matches, the task is already exactly what this script would register, so
-    # leave it running: no stop, no unregister, no service bounce.
+    # The description carries a hash of everything that defines the task,
+    # including the script content. If it matches, the task is already exactly
+    # what this script would register, so leave it running: no stop, no
+    # unregister, no service bounce.
     $principalKind = if ($AsSystem) { 'SYSTEM' } else { $user }
     $triggerKind = if ($AsSystem -or $RunAtStartup) { 'startup' } else { 'logon' }
-    $signature = '{0}|{1}|{2}|{3}|{4}|{5}' -f $TaskDefinitionVersion, $Name, $Action.Execute, $Action.Arguments, $principalKind, $triggerKind
+    $scriptHash = ''
+    if (Test-Path -LiteralPath $ScriptPath) {
+        $scriptHash = (Get-FleetSha256 -Path $ScriptPath).Substring(0, 16)
+    }
+    $signature = '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $TaskDefinitionVersion, $Name, $Action.Execute, $Action.Arguments, $principalKind, $triggerKind, $scriptHash
     $stamp = (Get-FleetSha256Text -Text $signature).Substring(0, 12)
     $expectedDescription = '{0} [ocf:{1}]' -f $Description, $stamp
 
@@ -111,14 +120,17 @@ function Start-FleetTaskIfNeeded {
     Start-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
 }
 try {
-    $privoxyAction = New-FleetTaskAction -Script (Join-Path $FleetBin 'start-privoxy.ps1')
-    Register-FleetTask -Name $FleetPrivoxyTask -Action $privoxyAction -Description 'OpenCode Fleet Privoxy SOCKS5 bridge'
+    $privoxyScript = Join-Path $FleetBin 'start-privoxy.ps1'
+    $privoxyAction = New-FleetTaskAction -Script $privoxyScript
+    Register-FleetTask -Name $FleetPrivoxyTask -Action $privoxyAction -ScriptPath $privoxyScript -Description 'OpenCode Fleet Privoxy SOCKS5 bridge'
 
-    $opencodeAction = New-FleetTaskAction -Script (Join-Path $FleetBin 'start-opencode.ps1')
-    Register-FleetTask -Name $FleetOpenCodeTask -Action $opencodeAction -Description 'OpenCode Fleet background server supervisor'
+    $opencodeScript = Join-Path $FleetBin 'start-opencode.ps1'
+    $opencodeAction = New-FleetTaskAction -Script $opencodeScript
+    Register-FleetTask -Name $FleetOpenCodeTask -Action $opencodeAction -ScriptPath $opencodeScript -Description 'OpenCode Fleet background server supervisor'
 
-    $watchdogAction = New-FleetTaskAction -Script (Join-Path $FleetBin 'watchdog.ps1')
-    Register-FleetTask -Name $FleetWatchdogTask -Action $watchdogAction -Description 'OpenCode Fleet self-healing watchdog' -AsSystem
+    $watchdogScript = Join-Path $FleetBin 'watchdog.ps1'
+    $watchdogAction = New-FleetTaskAction -Script $watchdogScript
+    Register-FleetTask -Name $FleetWatchdogTask -Action $watchdogAction -ScriptPath $watchdogScript -Description 'OpenCode Fleet self-healing watchdog' -AsSystem
 
     if ($Start) {
         Write-FleetLog 'Starting OpenCode Fleet tasks...'
