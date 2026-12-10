@@ -94,6 +94,97 @@ The first run is still bounded by the winget downloads (roughly 300-400 MB), but
 8. Optionally installs OpenSSH Server, key-only, listening on `127.0.0.1` by default.
 9. Runs `verify.ps1` and prints a pass/fail report.
 
+## Rollout at 100 PCs: image once, personalize at first boot
+
+For a lab, do not run the installer against 100 machines over the WAN. Build one
+reference machine and multicast the image; first boot runs the offline
+bootstrap and writes its result to a status share. The full decision matrix,
+timings and alternatives are in [ROLLOUT-100.md](ROLLOUT-100.md).
+
+### Reference machine
+
+1. Install Windows, Git, Cloudflare WARP, Privoxy, cloudflared, OpenSSH Server,
+   Bun and OpenCode, and create the lab user.
+2. Copy the repository to `C:\ProgramData\OpenCodeFleet\seed\repo`.
+3. Stage machine-wide `opencode.exe` and `bun.exe` in
+   `C:\ProgramData\OpenCodeFleet\tools` and add that directory to the **system**
+   `PATH`. The resolvers fall back to `Get-Command`, so the tools survive
+   sysprep even though a per-user `~\.opencode\bin` and `~\.bun` do not.
+4. Do **not** register WARP or create a tunnel token on the reference machine.
+5. From an elevated PowerShell, register the first-boot task:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\ProgramData\OpenCodeFleet\seed\repo\windows\install-first-boot.ps1 `
+  -User LAB\labuser `
+  -ConfigShare \\fleet-seed\config `
+  -StatusShare \\fleet-seed\status
+```
+
+The task runs as the lab user with highest privileges at logon. That user must
+be a local administrator, or the task cannot run without UAC. The account must
+exist after deployment: sysprep discards local accounts and profiles, so use a
+domain account or create the local user from `unattend.xml` and register the
+task from `FirstLogonCommands` (see [ROLLOUT-100.md](ROLLOUT-100.md)).
+
+6. Edit `C:\ProgramData\OpenCodeFleet\first-boot\template.json` for lab
+   defaults. Lowercase placeholders `{machine}`, `{sam}`, `{user}` and
+   `{userhome}` are expanded on the target. Machine name, user and profile are
+   always taken from the running PC, never from the reference machine.
+   Relative `SshAuthorizedKeysFile` and `TunnelTokenFile` paths resolve from
+   the template directory.
+7. Run `sysprep /generalize /oobe /shutdown`, capture the image, and multicast
+   it. FOG can assign each host name during deployment, so first boot does not
+   need a rename-and-reboot cycle.
+
+### First boot
+
+`OpenCodeFleet First Boot` runs `first-boot.ps1`, which:
+
+1. reads the deployed computer name;
+2. applies an optional per-machine override from
+   `\\fleet-seed\config\<PC>.json`, then writes
+   `C:\ProgramData\OpenCodeFleet\config\fleet.json`;
+3. runs `bootstrap.ps1 -ConfigPath ... -SkipWinget -SkipOpenCodeInstall`;
+4. runs `verify.ps1 -Json`, writes `first-boot\ready.json`, and publishes
+   `<PC>.json`, `<PC>.bootstrap.log` and `<PC>.verify.json` to the status share;
+5. removes its task only after the status is written. A failed attempt stays
+   registered and retries at the next logon, up to `-MaxAttempts` (default 3).
+   `-ForceRetry` runs it now and resets the counter.
+
+If sysprep or the deployment tool drops the task, register it from
+`unattend.xml` at first logon instead (the repository is already in the image):
+
+```xml
+<FirstLogonCommands>
+  <SynchronousCommand wcm:action="add">
+    <Order>1</Order>
+    <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\OpenCodeFleet\seed\repo\windows\install-first-boot.ps1 -SkipCopy -User LAB\labuser -StatusShare \\fleet-seed\status -RunNow</CommandLine>
+  </SynchronousCommand>
+</FirstLogonCommands>
+```
+
+OpenCode authentication is not cloned. Use a dedicated lab account/API key from
+the protected config share, or sign in once per user, then rotate it after the
+rollout.
+
+### Collect and repair
+
+From the admin PC:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\collect-fleet-status.ps1 `
+  -StatusShare \\fleet-seed\status `
+  -ExpectedMachinesFile .\lab-pcs.txt `
+  -OutFile .\fleet-status.csv
+```
+
+The collector prints a table and writes CSV. It exits 1 when any machine is
+`failed`, `degraded`, `exhausted`, `stale`, `invalid` or missing, so it can run
+as a scheduled check. `success` means bootstrap and verify both passed;
+`degraded` means bootstrap passed but verification failed. Re-run
+`first-boot.ps1 -ForceRetry` or `bootstrap.ps1` on those machines; both are
+idempotent.
+
 ## Verify and operate
 
 ```powershell
@@ -260,7 +351,7 @@ Packages installed by winget are left in place. The script prints the uninstall 
 
 **Custom upstream reports a failed `warp=on` probe.** That is expected: `upstream.conf` selects a fixed egress, so WARP is not on the path. The watchdog and `verify.ps1` treat this as healthy when the proxy trace returns an IP. A reset cannot change a fixed upstream's IP; it reports incomplete when every free model is exhausted on that egress. Run `opencode-proxy upstream warp` to return to WARP.
 
-**Validation before deployment.** From the repository root, `bash tests/state-machines.test.sh` exercises lock takeover, lease freshness, owner-only release, and WARP status parsing against the real functions, and `bun test tests/privacy-reset.test.js` covers reset-result freshness and cooldowns. PowerShell files are parse-checked without executing them: `pwsh tests/parse-powershell.ps1` (pass `-Path <dir>` to check another tree).
+**Validation before deployment.** From the repository root, `bash tests/state-machines.test.sh` exercises lock takeover, lease freshness, owner-only release, and WARP status parsing against the real functions, and `bun test tests/privacy-reset.test.js` covers reset-result freshness and cooldowns. `pwsh tests/first-boot.test.ps1` covers config merging, identity override, placeholders, retry policy, and atomic status writes, and `pwsh tests/collector.test.ps1` covers the status-share collector against fixtures. PowerShell files are parse-checked without executing them: `pwsh tests/parse-powershell.ps1` (pass `-Path <dir>` to check another tree).
 
 ## File layout
 
@@ -272,6 +363,9 @@ C:\ProgramData\OpenCodeFleet\
   config\tunnel.token  optional, private
   state.json           resolved executable paths and settings
   logs\
+  first-boot\          template.json, settings.json, state.json, ready.json
+  seed\repo\           staged repository used by install-first-boot.ps1
+  tools\               optional machine-wide opencode.exe and bun.exe
 ```
 
 User files:

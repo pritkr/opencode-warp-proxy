@@ -75,7 +75,29 @@ clients in one pass.
    usual reason a golden image "loses" OpenCode.
 5. Do **not** register WARP or create tunnel tokens on the reference machine.
    Registration is per-device; first boot does it.
-6. Run `sysprep /generalize /oobe /shutdown`, capture the image with FOG or
+6. Register the first-boot task and write the lab template. From an elevated
+   PowerShell:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File C:\ProgramData\OpenCodeFleet\seed\repo\windows\install-first-boot.ps1 `
+     -User LAB\labuser `
+     -ConfigShare \\fleet-seed\config `
+     -StatusShare \\fleet-seed\status
+   ```
+
+   The task runs as the lab user with **highest privileges** at logon. The user
+   must be a local administrator, or the task cannot run without UAC. The account
+   must exist **after** deployment: sysprep discards local accounts and profiles,
+   so use a domain account such as `LAB\labuser`, or create the local user from
+   `unattend.xml` and register the task with the `FirstLogonCommands` fallback
+   below.
+7. Edit `C:\ProgramData\OpenCodeFleet\first-boot\template.json` for lab
+   defaults. Lowercase placeholders `{machine}`, `{sam}`, `{user}` and
+   `{userhome}` are expanded on the target. Machine name, user and profile are
+   always taken from the running PC, never from the reference machine.
+   Relative `SshAuthorizedKeysFile` and `TunnelTokenFile` paths resolve from
+   the template directory.
+8. Run `sysprep /generalize /oobe /shutdown`, capture the image with FOG or
    Clonezilla, and multicast it to the lab. FOG can assign each host's name (and
    optionally join AD) during deployment, which avoids a rename-and-reboot step
    on first boot.
@@ -86,29 +108,58 @@ it is minutes.
 
 ### First boot: personalize, do not reinstall
 
-Create one scheduled task in the image (or from `unattend.xml`):
+`install-first-boot.ps1` registers `OpenCodeFleet First Boot`. It runs as the
+lab user at logon, with highest privileges, and calls `first-boot.ps1`, which:
 
-- runs as the lab user, highest privileges, at logon, once;
-- calls a small first-boot wrapper, which:
-  1. uses the name FOG assigned at deploy time (or the current name);
-  2. reads a template and writes
-     `C:\ProgramData\OpenCodeFleet\fleet.json` for this machine;
-  3. runs
-     `bootstrap.ps1 -ConfigPath ... -SkipWinget -SkipOpenCodeInstall`;
-  4. writes `ready.json` and `bootstrap.log` to a status share such as
-     `\\fleet-seed\status\%COMPUTERNAME%.json`;
-  5. deletes the first-boot task so a later reboot does not repeat it.
+1. reads the name FOG assigned at deploy time (or the current name);
+2. optionally reads `\\fleet-seed\config\<PC>.json` as a per-machine
+   override, then writes `C:\ProgramData\OpenCodeFleet\config\fleet.json`;
+3. runs
+   `bootstrap.ps1 -ConfigPath ... -SkipWinget -SkipOpenCodeInstall`;
+4. runs `verify.ps1 -Json`, writes `first-boot\ready.json`, and publishes
+   `<PC>.json`, `<PC>.bootstrap.log` and `<PC>.verify.json` to
+   `\\fleet-seed\status`;
+5. removes its task **after** the status is safely written. A failed attempt
+   stays registered and retries at the next logon, up to `-MaxAttempts`
+   (default 3). `-ForceRetry` runs it immediately and resets the counter.
+
+If sysprep or the deployment tool drops the task, register it from
+`unattend.xml` at first logon instead:
+
+```xml
+<FirstLogonCommands>
+  <SynchronousCommand wcm:action="add">
+    <Order>1</Order>
+    <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\OpenCodeFleet\seed\repo\windows\install-first-boot.ps1 -SkipCopy -User LAB\labuser -StatusShare \\fleet-seed\status -RunNow</CommandLine>
+  </SynchronousCommand>
+</FirstLogonCommands>
+```
 
 First boot needs no WAN downloads. WARP registration, the tunnel (if used),
 service config and scheduled tasks all happen locally; the whole step is under
 a couple of minutes per machine and runs on all 100 in parallel.
 
+OpenCode authentication is separate. Do not clone a personal token. Use a
+dedicated lab account/API key injected from the protected config share, or sign
+in once per user, then rotate the credential after rollout.
+
 ### Verify and repair
 
-- The admin reads the status share; every machine should have
-  `ready.json` with the bootstrap result and the `verify.ps1` summary.
-- Re-run `bootstrap.ps1` on failures. It is idempotent: unchanged files, tasks
-  and config are skipped.
+- Collect the status share from the admin PC:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File windows\collect-fleet-status.ps1 `
+    -StatusShare \\fleet-seed\status `
+    -ExpectedMachinesFile .\lab-pcs.txt `
+    -OutFile .\fleet-status.csv
+  ```
+
+  It exits 1 when any machine is `failed`, `degraded`, `exhausted`, `stale`,
+  `invalid` or missing, so it can run as a scheduled check.
+- `success` means bootstrap and verify both passed. `degraded` means bootstrap
+  passed but verification failed; inspect `<PC>.verify.json`.
+- Re-run `bootstrap.ps1` or `first-boot.ps1 -ForceRetry` on failures. Both are
+  idempotent: unchanged files, tasks and config are skipped.
 - Keep the image's tool versions pinned. Update the image quarterly, or push
   `opencode-proxy`/`privacy-shield.js` updates as a small pulled payload.
 
@@ -122,14 +173,20 @@ licences. Configuration Manager is overkill unless it is already deployed.
 
 Package for the tool:
 
-1. Zip the repository plus a small `Install-Fleet.ps1` that writes a
-   per-machine `fleet.json` and runs
-   `bootstrap.ps1 -SkipWinget -SkipOpenCodeInstall`.
+1. Package the repository with `install-first-boot.ps1`. Run it elevated on
+   each endpoint; it stages the repo under `C:\ProgramData\OpenCodeFleet`,
+   writes the template/settings, and registers the same first-boot task:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\windows\install-first-boot.ps1 `
+     -User LAB\labuser -StatusShare \\fleet-seed\status -RunNow
+   ```
+
 2. Pre-stage the vendor installers and the OpenCode/Bun binaries on a LAN share
    (or in the tool's package store). Install them **before** bootstrap runs, or
    let the package install them with `-SkipWinget` off but with a local source.
-3. Deploy as SYSTEM or as the lab user with highest privileges, in waves:
-   canary 3, then 10, then the remaining 87.
+3. Deploy as the lab user with highest privileges, in waves: canary 3, then 10,
+   then the remaining 87.
 4. Have each machine write its result to the same status share. The management
    tool should show failures; re-run the package on those.
 
@@ -145,8 +202,9 @@ Only choose this if Path A and Path B are impossible. It is the custom build.
   read-only share (`\\seedN\FleetPayload`).
 - The admin PC runs one WinRM command per target (16-24 concurrent), which:
   1. copies the payload from its assigned seed with `robocopy` or BITS;
-  2. creates a one-shot scheduled task running the setup wrapper elevated;
-  3. writes the result to `\\seed1\status`.
+  2. runs `install-first-boot.ps1 -SkipCopy -RunNow` (or registers the task and
+     lets the next logon start it);
+  3. writes the result to `\\seed1\status` through `first-boot.ps1`.
 - Use one temporary local admin account (same password on the lab VLAN) or a
   domain service account. Remove or rotate it after rollout. Never expose WinRM
   outside the lab VLAN.
