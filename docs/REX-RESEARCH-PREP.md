@@ -187,3 +187,40 @@ app, Mac: `cloudflared access tcp … --url localhost:7297` +
 - Latency claim: measure, don't vibe. Record whoami wall-times per tier in
   the image test notes; LAN-direct must beat tunnel, tunnel must beat the
   old relay path, or the tier order is wrong.
+
+## Execution log — prep done 2026-12-11 (this research round)
+
+Done and verified:
+
+- **Samsung machine PATH:** `C:\Program Files\Rex Server` added idempotently;
+  fresh pane `where.exe rex` resolves. Reproduced by
+  `windows/prepare-rex-remote.ps1` (report-only unless `-Apply`).
+- **Access service token:** `rex-cli-mac` created (1-year expiry); secret
+  lives only in `~/.cloudflared/rex-cli.env` on the admin Mac (mode 600).
+- **Strict-auth lesson:** allow + service-token is rejected (error 12130) —
+  service tokens require a `non_identity` (Service Auth) policy. Created
+  `Rex CLI service token` (non_identity) and attached it at precedence 2 to
+  the existing Fleet app (a separate SSH app creation 409s: both hostnames
+  are already destinations of the one app; the Owner policy is preserved).
+- **Token rotation:** the first secret was inadvertently printed by
+  `cloudflared --help` (it displays env values as flag defaults) and was
+  therefore treated as compromised: deleted, recreated, policy repointed,
+  list verified to contain exactly one token. Rule: **never run any
+  `cloudflared --help/-h` with token env vars sourced.**
+
+Bearer test results (Mac → Samsung tunnel):
+
+| Path | Result |
+|---|---|
+| Direct HTTPS with `CF-Access-Client-Id/Secret` headers | **200** (OpenCode UI) — token + policy + edge valid |
+| `cloudflared access tcp` with token flags or `-H` headers (2026.12.0) | `websocket: bad handshake` |
+| `cloudflared access ssh` with token env (2026.12.0) | `websocket: bad handshake` |
+| `cloudflared access tcp` with isolated 2026.5.1 binary | `websocket: bad handshake` (downgrade is **not** a fix) |
+| `scripts/cf-access-proxy.py` (loopback, header-injecting, raw relay) | **200** via plain HTTP to localhost — proven bearer for the Rex HTTP fallback |
+
+Remaining gates, in order: (1) reboot-with-human → OpenSSH capability
+completes → bootstrap SSH step → Gate 1 SSH-LAN Rex; (2) Gate 2 anywhere
+via `access ssh` ProxyCommand or browser-login-cached `access tcp`, whichever
+the rebooted machine proves; (3) optional Rex loopback HTTP listener
+(`prepare-rex-remote.ps1 -Apply -ExtraHttpListen`) + proxy end-to-end Rex
+test; (4) retire Tailscale-Rex endpoint.
