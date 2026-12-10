@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/pritkr/opencode-warp-proxy/main/ins
 
 ### Windows fleet
 
-For Windows desktops and servers, use the unattended bundle in [`windows/`](windows/README.md). It installs the same proxy stack with Task Scheduler supervisors, a SYSTEM watchdog, optional OpenSSH, and Cloudflare Tunnel access, with no UAC prompts after the first setup. For rolling the bundle out to a lab of 100 PCs, see [`windows/ROLLOUT-100.md`](windows/ROLLOUT-100.md) and the image-first-boot scripts [`install-first-boot.ps1`](windows/install-first-boot.ps1) and [`first-boot.ps1`](windows/first-boot.ps1).
+For Windows desktops and servers, use the unattended bundle in [`windows/`](windows/README.md). It installs the same proxy stack with Task Scheduler supervisors, a SYSTEM watchdog, optional OpenSSH, and Cloudflare Tunnel access, with no UAC prompts after the first setup. For rolling the bundle out to a lab of 100 PCs, see [`windows/ROLLOUT-100.md`](windows/ROLLOUT-100.md) and the image-first-boot scripts [`install-first-boot.ps1`](windows/install-first-boot.ps1) and [`first-boot.ps1`](windows/first-boot.ps1). For a plain-English visual overview of the whole system, open [`docs/architecture.html`](docs/architecture.html) in a browser (self-contained, works offline).
 
 ---
 
