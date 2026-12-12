@@ -23,7 +23,7 @@ const DefaultCooldown = 5 * time.Second
 
 const (
 	appDirName    = "opencode-warp"
-	clientTimeout = 5 * time.Second
+	clientTimeout = 15 * time.Second
 	maxBodyBytes  = 1 << 20
 	shutdownDelay = 10 * time.Millisecond
 )
