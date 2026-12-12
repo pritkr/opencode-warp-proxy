@@ -5,7 +5,7 @@ import path from "node:path";
 
 const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|429/i;
 const TRANSIENT_RE = /ECONNRESET|socket connection was closed unexpectedly|Connection lost while reading/i;
-const DEBOUNCE_MS = 3000;
+const DEBOUNCE_MS = 4000;
 const RESUME_COOLDOWN_MS = 500;
 const MAX_CONSECUTIVE_RESUMES = 8;
 const RECONNECT_MS = 1000;
@@ -176,8 +176,8 @@ export default {
               if (isQuota) {
                 const rotated = await performRotation(ev?.type || "event");
                 if (!rotated) {
-                  await new Promise((r) => setTimeout(r, 2200));
-                  await performRotation("retry-after-debounce");
+                  // Another session just rotated; wait briefly for its new tunnel instead of rotating off it.
+                  await new Promise((r) => setTimeout(r, 1200));
                 }
               }
               entry.lastAt = Date.now();

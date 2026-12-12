@@ -469,13 +469,7 @@ func (p *Pool) Rotate(ctx context.Context) (SessionInfo, error) {
 			p.closeSession(c)
 			continue
 		}
-		if egressDiffers(prev.info, c.info) {
-			// Prefer jumping /32 (e.g. 2a09:bac1 <-> 2a09:bac5) before accepting same-/32 /64 change.
-			if i == attempts-1 || prev.info.EgressV6 == "" || c.info.EgressV6 == "" || v6Prefix32(prev.info.EgressV6) != v6Prefix32(c.info.EgressV6) {
-				break
-			}
-		}
-		if i == attempts-1 {
+		if egressDiffers(prev.info, c.info) || i == attempts-1 {
 			break
 		}
 		p.closeSession(c) // same egress: discard, try next endpoint/session
@@ -603,18 +597,6 @@ func egressDiffers(a, b SessionInfo) bool {
 		return true
 	}
 	return false
-}
-
-func v6Prefix32(s string) string {
-	ip := net.ParseIP(s)
-	if ip == nil {
-		return s
-	}
-	b := ip.To16()
-	if len(b) < 4 {
-		return s
-	}
-	return hex.EncodeToString(b[:4])
 }
 
 func v6Prefix64(s string) string {
