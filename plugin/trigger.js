@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 
 const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|429/i;
-const DEBOUNCE_MS = 5000;
-const RESUME_COOLDOWN_MS = 15000;
-const MAX_CONSECUTIVE_RESUMES = 2;
+const DEBOUNCE_MS = 3000;
+const RESUME_COOLDOWN_MS = 6000;
+const MAX_CONSECUTIVE_RESUMES = 4;
 const RECONNECT_MS = 1000;
 
 let salt = crypto.randomBytes(16).toString("hex");
