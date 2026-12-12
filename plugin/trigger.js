@@ -38,6 +38,27 @@ function auditLog(msg) {
   } catch {}
 }
 
+function claimResumeSlot(sessionID, now) {
+  const safeId = String(sessionID).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const lockPath = path.join(os.tmpdir(), `opencode-warp-resume-${safeId}.lock`);
+  try {
+    const fd = fs.openSync(lockPath, "wx", 0o600);
+    fs.writeSync(fd, String(now));
+    fs.closeSync(fd);
+    return true;
+  } catch (e) {
+    if (e?.code !== "EEXIST") return true;
+    try {
+      const ts = Number(fs.readFileSync(lockPath, "utf8")) || 0;
+      if (now - ts < RESUME_COOLDOWN_MS) return false;
+      fs.writeFileSync(lockPath, String(now));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 function defaultControlPath() {
   if (process.platform !== "win32") {
     const uid = typeof process.getuid === "function" ? process.getuid() : 0;
@@ -108,7 +129,11 @@ export default {
             const payload = ev?.data || ev?.properties || ev;
             if (ev?.type === "session.idle" || ev?.type === "session.execution.completed") {
               const sid = payload?.sessionID || ev?.durable?.aggregateID;
-              if (sid) SHARED.resumeState.delete(sid);
+              if (sid && SHARED.resumeState.has(sid)) {
+                const prev = SHARED.resumeState.get(sid);
+                auditLog(`recovery_ok sid=${sid} attempts=${prev.count}`);
+                SHARED.resumeState.delete(sid);
+              }
               continue;
             }
             const isError = ev?.type === "session.execution.failed" || ev?.type === "session.error";
@@ -120,7 +145,7 @@ export default {
             const now = Date.now();
             if (isError && ctx.session?.prompt && sessionID) {
               const st = SHARED.resumeState.get(sessionID) || { count: 0, lastAt: 0 };
-              if (st.count >= MAX_CONSECUTIVE_RESUMES || now - st.lastAt < RESUME_COOLDOWN_MS) {
+              if (st.count >= MAX_CONSECUTIVE_RESUMES || now - st.lastAt < RESUME_COOLDOWN_MS || !claimResumeSlot(sessionID, now)) {
                 auditLog(`resume_skip sid=${sessionID} count=${st.count}`);
                 await performRotation(ev?.type || "event");
                 continue;

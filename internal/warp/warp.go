@@ -75,16 +75,17 @@ type sessionState struct {
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
 type Pool struct {
-	mu        sync.Mutex
-	createMu  sync.Mutex
-	sessions  []*sessionState
-	current   *sessionState
-	nextID    uint64
-	epIdx     int
-	endpoints []endpoint
-	factory   sessionFactory
-	probe     probeFunc
-	closed    bool
+	mu                  sync.Mutex
+	createMu            sync.Mutex
+	sessions            []*sessionState
+	current             *sessionState
+	nextID              uint64
+	epIdx               int
+	endpoints           []endpoint
+	factory             sessionFactory
+	probe               probeFunc
+	closed              bool
+	directCooldownUntil time.Time
 }
 
 // NewPool loads (or registers, non-interactively) the WARP profile at
@@ -166,8 +167,16 @@ func realFactory(tlsCfg *tls.Config) sessionFactory {
 // the new session is NOT made current here.
 func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 	p.mu.Lock()
-	ep := p.endpoints[p.epIdx%len(p.endpoints)]
-	p.epIdx++
+	var ep endpoint
+	now := time.Now()
+	for range len(p.endpoints) {
+		cand := p.endpoints[p.epIdx%len(p.endpoints)]
+		p.epIdx++
+		ep = cand
+		if !cand.direct || !now.Before(p.directCooldownUntil) {
+			break
+		}
+	}
 	p.mu.Unlock()
 
 	dialer, err := p.factory(ctx, ep)
@@ -371,6 +380,9 @@ func (p *Pool) Rotate(ctx context.Context) (SessionInfo, error) {
 		return SessionInfo{}, errClosed
 	}
 	prev := p.current
+	if prev != nil && prev.info.Transport == "direct" {
+		p.directCooldownUntil = time.Now().Add(10 * time.Minute)
+	}
 	p.mu.Unlock()
 
 	attempts := 2 * len(p.endpoints)

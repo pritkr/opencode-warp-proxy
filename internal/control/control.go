@@ -19,7 +19,7 @@ import (
 )
 
 // DefaultCooldown is the minimum interval between accepted /rotate calls.
-const DefaultCooldown = 5 * time.Second
+const DefaultCooldown = 2 * time.Second
 
 const (
 	appDirName    = "opencode-warp"
