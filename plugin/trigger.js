@@ -127,7 +127,11 @@ export default {
         try {
           for await (const ev of ctx.event.subscribe()) {
             const payload = ev?.data || ev?.properties || ev;
-            if (ev?.type === "session.idle" || ev?.type === "session.execution.completed") {
+            if (
+              ev?.type === "session.execution.succeeded" ||
+              ev?.type === "session.execution.completed" ||
+              ev?.type === "session.idle"
+            ) {
               const sid = payload?.sessionID || ev?.durable?.aggregateID;
               if (sid && SHARED.resumeState.has(sid)) {
                 const prev = SHARED.resumeState.get(sid);
