@@ -7,7 +7,7 @@ const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-li
 const TRANSIENT_RE = /ECONNRESET|socket connection was closed unexpectedly|Connection lost while reading/i;
 const DEBOUNCE_MS = 3000;
 const RESUME_COOLDOWN_MS = 6000;
-const MAX_CONSECUTIVE_RESUMES = 4;
+const MAX_CONSECUTIVE_RESUMES = 8;
 const RECONNECT_MS = 1000;
 
 const SHARED = (globalThis.__opencodeWarpTrigger ??= {
@@ -171,8 +171,9 @@ export default {
               // Claim synchronously before awaiting rotation so concurrent events cannot double-fire.
               const nextAttempt = st.count + 1;
               SHARED.resumeState.set(sessionID, { count: nextAttempt, lastAt: now, sentAt: 0 });
-              if (isQuota) await performRotation(ev?.type || "event");
-              auditLog(`resume_send sid=${sessionID} attempt=${nextAttempt} kind=${isQuota ? "quota" : "econnreset"}`);
+              const rotated = isQuota ? await performRotation(ev?.type || "event") : true;
+              const delayMs = rotated ? 300 : 2200;
+              auditLog(`resume_send sid=${sessionID} attempt=${nextAttempt} kind=${isQuota ? "quota" : "econnreset"} delay=${delayMs}`);
               setTimeout(() => {
                 const cur = SHARED.resumeState.get(sessionID);
                 if (cur) cur.sentAt = Date.now();
@@ -181,7 +182,7 @@ export default {
                   text: "Continue where you left off.",
                   resume: true,
                 }).catch((e) => auditLog(`resume_err sid=${sessionID} err=${e?.message || e}`));
-              }, 300);
+              }, delayMs);
             } else if (isQuota) {
               await performRotation(ev?.type || "event");
             }
