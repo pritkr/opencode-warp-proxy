@@ -6,7 +6,7 @@ import path from "node:path";
 const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|429/i;
 const TRANSIENT_RE = /ECONNRESET|socket connection was closed unexpectedly|Connection lost while reading/i;
 const DEBOUNCE_MS = 3000;
-const RESUME_COOLDOWN_MS = 6000;
+const RESUME_COOLDOWN_MS = 500;
 const MAX_CONSECUTIVE_RESUMES = 8;
 const RECONNECT_MS = 1000;
 
@@ -159,30 +159,37 @@ export default {
             const sessionID = payload?.sessionID || payload?.session?.id || ev?.durable?.aggregateID;
             const now = Date.now();
             if (isError && ctx.session?.prompt && sessionID) {
-              const st = SHARED.resumeState.get(sessionID) || { count: 0, lastAt: 0 };
+              const st = SHARED.resumeState.get(sessionID) || { count: 0, lastAt: 0, sentAt: 1 };
               if (st.lastAt && now - st.lastAt > 60_000) {
                 st.count = 0;
               }
-              if (st.count >= MAX_CONSECUTIVE_RESUMES || now - st.lastAt < RESUME_COOLDOWN_MS || !claimResumeSlot(sessionID, now)) {
+              const pendingSend = st.sentAt === 0 && now - st.lastAt < 10_000;
+              if (st.count >= MAX_CONSECUTIVE_RESUMES || pendingSend || now - st.lastAt < RESUME_COOLDOWN_MS || !claimResumeSlot(sessionID, now)) {
                 auditLog(`resume_skip sid=${sessionID} count=${st.count}`);
                 if (isQuota) await performRotation(ev?.type || "event");
                 continue;
               }
               // Claim synchronously before awaiting rotation so concurrent events cannot double-fire.
               const nextAttempt = st.count + 1;
-              SHARED.resumeState.set(sessionID, { count: nextAttempt, lastAt: now, sentAt: 0 });
-              const rotated = isQuota ? await performRotation(ev?.type || "event") : true;
-              const delayMs = rotated ? 300 : 2200;
-              auditLog(`resume_send sid=${sessionID} attempt=${nextAttempt} kind=${isQuota ? "quota" : "econnreset"} delay=${delayMs}`);
+              const entry = { count: nextAttempt, lastAt: now, sentAt: 0 };
+              SHARED.resumeState.set(sessionID, entry);
+              if (isQuota) {
+                const rotated = await performRotation(ev?.type || "event");
+                if (!rotated) {
+                  await new Promise((r) => setTimeout(r, 2200));
+                  await performRotation("retry-after-debounce");
+                }
+              }
+              entry.lastAt = Date.now();
+              auditLog(`resume_send sid=${sessionID} attempt=${nextAttempt} kind=${isQuota ? "quota" : "econnreset"}`);
               setTimeout(() => {
-                const cur = SHARED.resumeState.get(sessionID);
-                if (cur) cur.sentAt = Date.now();
+                entry.sentAt = Date.now();
                 ctx.session.prompt({
                   sessionID,
                   text: "Continue where you left off.",
                   resume: true,
                 }).catch((e) => auditLog(`resume_err sid=${sessionID} err=${e?.message || e}`));
-              }, delayMs);
+              }, 300);
             } else if (isQuota) {
               await performRotation(ev?.type || "event");
             }
