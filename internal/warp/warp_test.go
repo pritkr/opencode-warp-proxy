@@ -582,3 +582,31 @@ func TestProfileSaveLoadRoundtrip(t *testing.T) {
 		t.Fatalf("endpoints = %+v", eps)
 	}
 }
+
+func TestRotateClosesPinnedConns(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v4: "203.0.113.7", colo: "DEL"},
+		{v4: "203.0.113.9", colo: "FRA"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+	poolWithCurrent(t, p)
+
+	dial, release, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer release()
+	conn, err := dial(context.Background(), "tcp", "opencode.ai:443")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := p.Rotate(context.Background()); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if _, werr := conn.Write([]byte("ping")); werr == nil {
+		t.Fatal("conn.Write succeeded after Rotate; want closed conn")
+	}
+}

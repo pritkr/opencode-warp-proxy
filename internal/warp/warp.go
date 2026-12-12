@@ -71,6 +71,66 @@ type sessionState struct {
 	refs     atomic.Int64
 	draining atomic.Bool
 	done     atomic.Bool
+	connMu   sync.Mutex
+	conns    map[*trackedConn]struct{}
+}
+
+type trackedConn struct {
+	net.Conn
+	sess *sessionState
+	once sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		c.sess.untrackConn(c)
+	})
+	return c.Conn.Close()
+}
+
+func (s *sessionState) dialTracked(ctx context.Context, addr string) (net.Conn, error) {
+	conn, err := s.dialer.DialContext(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	tc := &trackedConn{Conn: conn, sess: s}
+	s.connMu.Lock()
+	if s.draining.Load() || s.done.Load() {
+		s.connMu.Unlock()
+		_ = conn.Close()
+		return nil, errClosed
+	}
+	if s.conns == nil {
+		s.conns = make(map[*trackedConn]struct{})
+	}
+	s.conns[tc] = struct{}{}
+	s.connMu.Unlock()
+	return tc, nil
+}
+
+func (s *sessionState) untrackConn(c *trackedConn) {
+	s.connMu.Lock()
+	if s.conns != nil {
+		delete(s.conns, c)
+	}
+	s.connMu.Unlock()
+}
+
+func (s *sessionState) closeConns() {
+	s.connMu.Lock()
+	if len(s.conns) == 0 {
+		s.connMu.Unlock()
+		return
+	}
+	conns := make([]*trackedConn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.conns = nil
+	s.connMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
@@ -309,7 +369,7 @@ func (p *Pool) Acquire(ctx context.Context) (DialFunc, func(), error) {
 		default:
 			return nil, fmt.Errorf("unsupported network %q", network)
 		}
-		conn, err := sess.dialer.DialContext(ctx, addr)
+		conn, err := sess.dialTracked(ctx, addr)
 		if err == nil {
 			return conn, nil
 		}
@@ -345,7 +405,7 @@ func (p *Pool) Acquire(ctx context.Context) (DialFunc, func(), error) {
 		if aerr != nil {
 			return nil, err
 		}
-		conn, derr := next.dialer.DialContext(ctx, addr)
+		conn, derr := next.dialTracked(ctx, addr)
 		if derr != nil {
 			next.release(p)
 			return nil, err
@@ -432,6 +492,12 @@ func (p *Pool) Rotate(ctx context.Context) (SessionInfo, error) {
 		closeOld = old.refs.Load() == 0
 	}
 	p.mu.Unlock()
+	if old != nil && old != cand {
+		// Sever existing keep-alive tunnels (e.g. Bun HTTP/2 pools) pinned
+		// to the retired session so retries immediately open fresh tunnels
+		// on the new egress instead of reusing the rate-limited IP.
+		old.closeConns()
+	}
 	if closeOld {
 		p.closeSession(old)
 	}
@@ -488,6 +554,7 @@ func (p *Pool) dialerClose(s *sessionState) error {
 	if !s.done.CompareAndSwap(false, true) {
 		return nil
 	}
+	s.closeConns()
 	return s.dialer.Close()
 }
 
