@@ -60,6 +60,7 @@ type endpoint struct {
 	transport string
 	direct    bool
 	upstream  string
+	preferV6  bool
 }
 
 type sessionFactory func(ctx context.Context, ep endpoint) (sessionDialer, error)
@@ -163,7 +164,15 @@ func NewPool(ctx context.Context, configPath string) (*Pool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("prepare TLS: %w", err)
 	}
-	eps := buildEndpoints(idn.cfg)
+	baseEps := buildEndpoints(idn.cfg)
+	eps := make([]endpoint, 0, len(baseEps)*2+2)
+	for _, ep := range baseEps {
+		v6 := ep
+		v6.preferV6 = true
+		v4 := ep
+		v4.preferV6 = false
+		eps = append(eps, v6, v4)
+	}
 	if envUp := strings.TrimSpace(os.Getenv("OPENCODE_WARP_UPSTREAMS")); envUp != "" {
 		for _, u := range strings.Split(envUp, ",") {
 			if u = strings.TrimSpace(u); u != "" {
@@ -216,7 +225,7 @@ func realFactory(tlsCfg *tls.Config) sessionFactory {
 			TLSConfig:      tlsCfg,
 			QUICConfig:     qcfg,
 			Endpoint:       ep.udp,
-			DNSResolver:    &api.TunnelDNSResolver{UseOSResolver: true, PreferIPv6: true},
+			DNSResolver:    &api.TunnelDNSResolver{UseOSResolver: true, PreferIPv6: ep.preferV6},
 			ResolveLocally: true,
 		})
 	}
@@ -441,7 +450,7 @@ func (p *Pool) Rotate(ctx context.Context) (SessionInfo, error) {
 	}
 	prev := p.current
 	if prev != nil && prev.info.Transport == "direct" {
-		p.directCooldownUntil = time.Now().Add(10 * time.Minute)
+		p.directCooldownUntil = time.Now().Add(2 * time.Minute)
 	}
 	p.mu.Unlock()
 
