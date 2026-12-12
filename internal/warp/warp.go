@@ -10,13 +10,18 @@
 package warp
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -50,8 +55,11 @@ type sessionDialer interface {
 }
 
 type endpoint struct {
-	udp   *net.UDPAddr
-	label string
+	udp       *net.UDPAddr
+	label     string
+	transport string
+	direct    bool
+	upstream  string
 }
 
 type sessionFactory func(ctx context.Context, ep endpoint) (sessionDialer, error)
@@ -95,6 +103,14 @@ func NewPool(ctx context.Context, configPath string) (*Pool, error) {
 		return nil, fmt.Errorf("prepare TLS: %w", err)
 	}
 	eps := buildEndpoints(idn.cfg)
+	if envUp := strings.TrimSpace(os.Getenv("OPENCODE_WARP_UPSTREAMS")); envUp != "" {
+		for _, u := range strings.Split(envUp, ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				eps = append(eps, endpoint{upstream: u, label: redactProxyLabel(u), transport: "upstream-http"})
+			}
+		}
+	}
+	eps = append(eps, endpoint{direct: true, label: "direct", transport: "direct"})
 	if len(eps) == 0 {
 		return nil, fmt.Errorf("no usable endpoints in profile")
 	}
@@ -127,13 +143,19 @@ func realFactory(tlsCfg *tls.Config) sessionFactory {
 		MaxIncomingUniStreams:          100,
 	}
 	return func(ctx context.Context, ep endpoint) (sessionDialer, error) {
+		if ep.direct {
+			return directDialer{}, nil
+		}
+		if ep.upstream != "" {
+			return newHTTPUpstreamDialer(ep.upstream)
+		}
 		// ResolveLocally with the OS resolver matches stock usque l4-http-proxy
 		// defaults; hostname targets are resolved locally before CONNECT.
 		return api.NewL4Proxy(api.L4ProxyConfig{
 			TLSConfig:      tlsCfg,
 			QUICConfig:     qcfg,
 			Endpoint:       ep.udp,
-			DNSResolver:    &api.TunnelDNSResolver{UseOSResolver: true},
+			DNSResolver:    &api.TunnelDNSResolver{UseOSResolver: true, PreferIPv6: true},
 			ResolveLocally: true,
 		})
 	}
@@ -163,10 +185,14 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 		_ = dialer.Close()
 		return nil, errClosed
 	}
+	transport := ep.transport
+	if transport == "" {
+		transport = "masque-l4"
+	}
 	p.nextID++
 	st := &sessionState{
 		info: SessionInfo{
-			ID: p.nextID, Endpoint: ep.label, Transport: "masque-l4",
+			ID: p.nextID, Endpoint: ep.label, Transport: transport,
 			EgressV4: v4, EgressV6: v6, Colo: colo, Active: true,
 		},
 		dialer: dialer,
@@ -534,4 +560,77 @@ func parseTrace(body string) (v4, v6, colo string) {
 		}
 	}
 	return v4, v6, colo
+}
+
+type directDialer struct{}
+
+func (directDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 15 * time.Second}
+	return d.DialContext(ctx, "tcp", target)
+}
+
+func (directDialer) Close() error { return nil }
+
+type httpUpstreamDialer struct {
+	proxyAddr string
+	auth      string
+}
+
+func newHTTPUpstreamDialer(rawURL string) (*httpUpstreamDialer, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid http upstream %q", rawURL)
+	}
+	addr := u.Host
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		port := "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+		addr = net.JoinHostPort(addr, port)
+	}
+	var auth string
+	if u.User != nil {
+		pw, _ := u.User.Password()
+		auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+pw))
+	}
+	return &httpUpstreamDialer{proxyAddr: addr, auth: auth}, nil
+}
+
+func (d *httpUpstreamDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: 15 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", d.proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
+	if d.auth != "" {
+		req += "Proxy-Authorization: " + d.auth + "\r\n"
+	}
+	req += "\r\n"
+	if _, err := io.WriteString(conn, req); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream CONNECT %s: %s", target, resp.Status)
+	}
+	return conn, nil
+}
+
+func (*httpUpstreamDialer) Close() error { return nil }
+
+func redactProxyLabel(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "upstream"
+	}
+	return u.Scheme + "://" + u.Host
 }

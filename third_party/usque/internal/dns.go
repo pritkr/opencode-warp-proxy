@@ -26,6 +26,21 @@ type TunnelDNSResolver struct {
 	// UseOSResolver, when true, uses net.DefaultResolver for Resolve instead of DNSAddrs.
 	// Set when -l and --system-dns; otherwise with -l, DNSAddrs are queried over the host.
 	UseOSResolver bool
+
+	// PreferIPv6, when true, selects an IPv6 (non-IPv4) address when available,
+	// falling back to IPv4 only when no AAAA record exists.
+	PreferIPv6 bool
+}
+
+func pickIP(ips []net.IP, preferV6 bool) net.IP {
+	if preferV6 {
+		for _, ip := range ips {
+			if ip.To4() == nil {
+				return ip
+			}
+		}
+	}
+	return ips[0]
 }
 
 // Resolve performs a DNS lookup using the provided DNS resolvers.
@@ -46,7 +61,7 @@ func (r TunnelDNSResolver) Resolve(ctx context.Context, name string) (net.IP, er
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("no IP address for %q", name)
 		}
-		return ips[0], nil
+		return pickIP(ips, r.PreferIPv6), nil
 	}
 
 	if len(r.DNSAddrs) == 0 {
