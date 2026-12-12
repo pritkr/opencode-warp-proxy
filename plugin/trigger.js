@@ -160,6 +160,9 @@ export default {
             const now = Date.now();
             if (isError && ctx.session?.prompt && sessionID) {
               const st = SHARED.resumeState.get(sessionID) || { count: 0, lastAt: 0 };
+              if (st.lastAt && now - st.lastAt > 60_000) {
+                st.count = 0;
+              }
               if (st.count >= MAX_CONSECUTIVE_RESUMES || now - st.lastAt < RESUME_COOLDOWN_MS || !claimResumeSlot(sessionID, now)) {
                 auditLog(`resume_skip sid=${sessionID} count=${st.count}`);
                 if (isQuota) await performRotation(ev?.type || "event");

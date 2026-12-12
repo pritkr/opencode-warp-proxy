@@ -591,6 +591,11 @@ func egressKnown(i SessionInfo) bool {
 // egressDiffers reports whether any comparable egress field changed.
 // IPv6 is compared at /64 granularity (the quota block granularity).
 func egressDiffers(a, b SessionInfo) bool {
+	aHasIP := a.EgressV4 != "" || a.EgressV6 != ""
+	bHasIP := b.EgressV4 != "" || b.EgressV6 != ""
+	if aHasIP && bHasIP && ((a.EgressV4 != "") != (b.EgressV4 != "") || (a.EgressV6 != "") != (b.EgressV6 != "")) {
+		return true
+	}
 	if a.EgressV4 != "" && b.EgressV4 != "" && a.EgressV4 != b.EgressV4 {
 		return true
 	}
