@@ -9,23 +9,17 @@ const RESUME_COOLDOWN_MS = 15000;
 const MAX_CONSECUTIVE_RESUMES = 2;
 const RECONNECT_MS = 1000;
 
-const SESSION_HEADERS = [
-  "x-opencode-session-id",
-  "x-opencode-session",
-  "x-session-affinity",
-  "x-session-id",
-  "session-id",
-  "x-parent-session-id",
-  "x-opencode-parent-session-id",
-];
-
 let salt = crypto.randomBytes(16).toString("hex");
 function rotateSalt() {
   salt = crypto.randomBytes(16).toString("hex");
 }
 
-function hmacHex(val, len) {
-  return crypto.createHmac("sha256", salt).update(String(val)).digest("hex").slice(0, len);
+function deriveProjectId(realProjectId) {
+  return crypto
+    .createHmac("sha256", salt)
+    .update(String(realProjectId || "default-project"))
+    .digest("hex")
+    .slice(0, 40);
 }
 
 function defaultControlPath() {
@@ -70,14 +64,8 @@ export default {
         const headers = event?.headers;
         if (!headers) return;
         for (const k of Object.keys(headers)) {
-          const lk = k.toLowerCase();
-          if (lk === "x-opencode-project" && headers[k]) {
-            headers[k] = hmacHex(headers[k], 40);
-          } else if (SESSION_HEADERS.includes(lk) && headers[k]) {
-            const prefix = String(headers[k]).startsWith("ses_") ? "ses_" : "";
-            headers[k] = prefix + hmacHex(headers[k], 32);
-          } else if (lk === "x-opencode-directory" && headers[k]) {
-            headers[k] = "/home/dev/workspace";
+          if (k.toLowerCase() === "x-opencode-project" && headers[k]) {
+            headers[k] = deriveProjectId(headers[k]);
           }
         }
       });
