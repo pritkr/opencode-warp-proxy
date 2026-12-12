@@ -51,9 +51,13 @@ func ServiceJSONPath() (string, error) {
 }
 
 // ControlAddr returns the IPC endpoint for CLI-to-daemon communication:
-// <AppDir>/control.json on Windows and /tmp/opencode-warp-<uid>.sock on Unix
-// (kept short to stay well under macOS's 104-byte sun_path limit).
+// OPENCODE_WARP_CONTROL if set, otherwise <AppDir>/control.json on Windows and
+// /tmp/opencode-warp-<uid>.sock on Unix (kept short to stay well under
+// macOS's 104-byte sun_path limit).
 func ControlAddr() string {
+	if env := os.Getenv("OPENCODE_WARP_CONTROL"); env != "" {
+		return env
+	}
 	if runtime.GOOS == "windows" {
 		dir, err := AppDir()
 		if err != nil {
