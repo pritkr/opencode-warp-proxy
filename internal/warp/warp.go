@@ -146,6 +146,7 @@ type Pool struct {
 	probe               probeFunc
 	closed              bool
 	directCooldownUntil time.Time
+	v6Cooldown          map[string]time.Time
 }
 
 // NewPool loads (or registers, non-interactively) the WARP profile at
@@ -440,8 +441,15 @@ func (p *Pool) Rotate(ctx context.Context) (SessionInfo, error) {
 		return SessionInfo{}, errClosed
 	}
 	prev := p.current
+	now := time.Now()
 	if prev != nil && prev.info.Transport == "direct" {
-		p.directCooldownUntil = time.Now().Add(2 * time.Minute)
+		p.directCooldownUntil = now.Add(2 * time.Minute)
+	}
+	if prev != nil && prev.info.EgressV6 != "" {
+		if p.v6Cooldown == nil {
+			p.v6Cooldown = make(map[string]time.Time)
+		}
+		p.v6Cooldown[v6Prefix32(prev.info.EgressV6)] = now.Add(60 * time.Second)
 	}
 	p.mu.Unlock()
 
@@ -469,7 +477,12 @@ func (p *Pool) Rotate(ctx context.Context) (SessionInfo, error) {
 			p.closeSession(c)
 			continue
 		}
-		if egressDiffers(prev.info, c.info) || i == attempts-1 {
+		if egressDiffers(prev.info, c.info) {
+			if i == attempts-1 || !p.isV6CooledDown(c.info.EgressV6) {
+				break
+			}
+		}
+		if i == attempts-1 {
 			break
 		}
 		p.closeSession(c) // same egress: discard, try next endpoint/session
@@ -597,6 +610,28 @@ func egressDiffers(a, b SessionInfo) bool {
 		return true
 	}
 	return false
+}
+
+func (p *Pool) isV6CooledDown(v6 string) bool {
+	if v6 == "" {
+		return false
+	}
+	p.mu.Lock()
+	until, ok := p.v6Cooldown[v6Prefix32(v6)]
+	p.mu.Unlock()
+	return ok && time.Now().Before(until)
+}
+
+func v6Prefix32(s string) string {
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return s
+	}
+	b := ip.To16()
+	if len(b) < 4 {
+		return s
+	}
+	return hex.EncodeToString(b[:4])
 }
 
 func v6Prefix64(s string) string {
