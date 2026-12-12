@@ -41,21 +41,25 @@ function auditLog(msg) {
 function claimResumeSlot(sessionID, now) {
   const safeId = String(sessionID).replace(/[^a-zA-Z0-9_-]/g, "_");
   const lockPath = path.join(os.tmpdir(), `opencode-warp-resume-${safeId}.lock`);
+  const mtxPath = `${lockPath}.mtx`;
   try {
-    const fd = fs.openSync(lockPath, "wx", 0o600);
-    fs.writeSync(fd, String(now));
-    fs.closeSync(fd);
-    return true;
-  } catch (e) {
-    if (e?.code !== "EEXIST") return true;
+    const mfd = fs.openSync(mtxPath, "wx", 0o600);
+    fs.closeSync(mfd);
+  } catch {
+    return false;
+  }
+  try {
+    let ts = 0;
     try {
-      const ts = Number(fs.readFileSync(lockPath, "utf8")) || 0;
-      if (now - ts < RESUME_COOLDOWN_MS) return false;
-      fs.writeFileSync(lockPath, String(now));
-      return true;
-    } catch {
-      return false;
-    }
+      ts = Number(fs.readFileSync(lockPath, "utf8")) || 0;
+    } catch {}
+    if (ts && now - ts < RESUME_COOLDOWN_MS) return false;
+    fs.writeFileSync(lockPath, String(now));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { fs.unlinkSync(mtxPath); } catch {}
   }
 }
 
@@ -130,7 +134,8 @@ export default {
             if (
               ev?.type === "session.execution.succeeded" ||
               ev?.type === "session.execution.completed" ||
-              ev?.type === "session.idle"
+              ev?.type === "session.idle" ||
+              (ev?.type === "session.status" && payload?.status?.type === "idle")
             ) {
               const sid = payload?.sessionID || ev?.durable?.aggregateID;
               if (sid && SHARED.resumeState.has(sid)) {
