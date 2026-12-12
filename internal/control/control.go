@@ -1,0 +1,394 @@
+package control
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+)
+
+// DefaultCooldown is the minimum interval between accepted /rotate calls.
+const DefaultCooldown = 5 * time.Second
+
+const (
+	appDirName    = "opencode-warp"
+	clientTimeout = 5 * time.Second
+	maxBodyBytes  = 1 << 20
+	shutdownDelay = 10 * time.Millisecond
+)
+
+// SessionSummary mirrors per-session egress details returned by /status.
+type SessionSummary struct {
+	ID          uint64 `json:"id"`
+	Endpoint    string `json:"endpoint"`
+	Transport   string `json:"transport"`
+	EgressV4    string `json:"egress_v4,omitempty"`
+	EgressV6    string `json:"egress_v6,omitempty"`
+	Colo        string `json:"colo,omitempty"`
+	ActiveConns int64  `json:"active_conns"`
+	Active      bool   `json:"active"`
+}
+
+// Status describes the current state of the proxy daemon.
+type Status struct {
+	Running        bool             `json:"running"`
+	ProxyAddr      string           `json:"proxy_addr,omitempty"`
+	SessionID      string           `json:"session_id,omitempty"`
+	EgressIP       string           `json:"egress_ip,omitempty"`
+	DistinctEgress int              `json:"distinct_egress,omitempty"`
+	Sessions       []SessionSummary `json:"sessions,omitempty"`
+	Rotations      int64            `json:"rotations"`
+	LastRotateAt   time.Time        `json:"last_rotate_at,omitempty"`
+	UptimeSeconds  int64            `json:"uptime_seconds"`
+}
+
+// RotateResponse is returned by POST /rotate.
+type RotateResponse struct {
+	Rotated   bool   `json:"rotated"`
+	Debounced bool   `json:"debounced,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Message   string `json:"message,omitempty"`
+}
+
+// StopResponse is returned by POST /stop.
+type StopResponse struct {
+	Stopping bool `json:"stopping"`
+}
+
+// Config configures a control Server.
+type Config struct {
+	// Cooldown sets the debounce window for POST /rotate.
+	// Zero defaults to DefaultCooldown; negative values disable debouncing.
+	Cooldown time.Duration
+
+	OnStatus func() Status
+	OnRotate func(ctx context.Context) (RotateResponse, error)
+	OnStop   func()
+}
+
+type controlInfo struct {
+	Addr  string `json:"addr"`
+	Token string `json:"token,omitempty"`
+}
+
+// Server exposes the local daemon control HTTP API.
+type Server struct {
+	addr      string
+	token     string
+	cooldown  time.Duration
+	cfg       Config
+	startedAt time.Time
+
+	ln   net.Listener
+	http *http.Server
+
+	mu         sync.Mutex
+	stopOnce   sync.Once
+	rotating   bool
+	rotations  int64
+	lastRotate time.Time
+
+	closeOnce sync.Once
+	cleanup   func()
+}
+
+// DefaultAddr returns the default platform-specific control endpoint path.
+// It must match config.ControlAddr(): /tmp/opencode-warp-<uid>.sock on Unix
+// (kept short for macOS sun_path), <AppDir>/control.json on Windows.
+func DefaultAddr() (string, error) {
+	if runtime.GOOS != "windows" {
+		return fmt.Sprintf("/tmp/opencode-warp-%d.sock", os.Getuid()), nil
+	}
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user config dir: %w", err)
+	}
+	return filepath.Join(cfgDir, appDirName, defaultControlFilename), nil
+}
+
+// NewServer starts a local control HTTP server bound to addr.
+// On Unix, addr is a Unix domain socket path. On Windows, addr is the path to
+// a control JSON file recording the ephemeral localhost port and bearer token.
+func NewServer(addr string, cfg Config) (*Server, error) {
+	if addr == "" {
+		var err error
+		addr, err = DefaultAddr()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	cooldown := cfg.Cooldown
+	if cooldown == 0 {
+		cooldown = DefaultCooldown
+	} else if cooldown < 0 {
+		cooldown = 0
+	}
+
+	ln, token, cleanup, err := listenControl(addr)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Server{
+		addr:      addr,
+		token:     token,
+		cooldown:  cooldown,
+		cfg:       cfg,
+		startedAt: time.Now(),
+		ln:        ln,
+		cleanup:   cleanup,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/rotate", s.handleRotate)
+	mux.HandleFunc("/stop", s.handleStop)
+
+	s.http = &http.Server{
+		Handler:           s.authMiddleware(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			// Listener closed unexpectedly; cleanup handles socket/file removal.
+			_ = s.Close()
+		}
+	}()
+
+	return s, nil
+}
+
+// Addr returns the configured control address or file path.
+func (s *Server) Addr() string {
+	return s.addr
+}
+
+// Close shuts down the control server and removes its socket or control file.
+func (s *Server) Close() error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		closeErr = s.http.Close()
+		if s.cleanup != nil {
+			s.cleanup()
+		}
+	})
+	return closeErr
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	if s.token == "" {
+		return next
+	}
+	expected := "Bearer " + s.token
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("Authorization")
+		if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var st Status
+	if s.cfg.OnStatus != nil {
+		st = s.cfg.OnStatus()
+	} else {
+		st = Status{Running: true}
+	}
+	if st.UptimeSeconds == 0 {
+		st.UptimeSeconds = int64(time.Since(s.startedAt).Seconds())
+	}
+	s.mu.Lock()
+	if st.Rotations == 0 {
+		st.Rotations = s.rotations
+	}
+	if st.LastRotateAt.IsZero() && !s.lastRotate.IsZero() {
+		st.LastRotateAt = s.lastRotate
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+
+	s.mu.Lock()
+	now := time.Now()
+	if s.rotating || (s.cooldown > 0 && !s.lastRotate.IsZero() && now.Sub(s.lastRotate) < s.cooldown) {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, RotateResponse{
+			Rotated:   false,
+			Debounced: true,
+			Message:   "rotation debounced",
+		})
+		return
+	}
+	s.rotating = true
+	s.mu.Unlock()
+
+	var (
+		resp RotateResponse
+		err  error
+	)
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("rotate panic: %v", rec)
+			}
+		}()
+		if s.cfg.OnRotate != nil {
+			resp, err = s.cfg.OnRotate(r.Context())
+		} else {
+			resp = RotateResponse{Rotated: true}
+		}
+	}()
+
+	s.mu.Lock()
+	s.rotating = false
+	// Stamp every attempt (including errors/panics) so a failing rotate
+	// path cannot be hammered without cooldown.
+	s.lastRotate = time.Now()
+	if err == nil {
+		s.rotations++
+	}
+	s.mu.Unlock()
+
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, StopResponse{Stopping: true})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+
+	s.stopOnce.Do(func() {
+		go func() {
+			time.Sleep(shutdownDelay)
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("control: OnStop panic: %v", rec)
+					}
+				}()
+				if s.cfg.OnStop != nil {
+					s.cfg.OnStop()
+				}
+			}()
+			_ = s.Close()
+		}()
+	})
+}
+
+// GetStatus queries GET /status on the daemon at addr.
+func GetStatus(addr string) (Status, error) {
+	var st Status
+	if err := doJSON(http.MethodGet, addr, "/status", &st); err != nil {
+		return Status{}, err
+	}
+	return st, nil
+}
+
+// Rotate triggers POST /rotate on the daemon at addr.
+func Rotate(addr string) (RotateResponse, error) {
+	var resp RotateResponse
+	if err := doJSON(http.MethodPost, addr, "/rotate", &resp); err != nil {
+		return RotateResponse{}, err
+	}
+	return resp, nil
+}
+
+// Stop triggers POST /stop on the daemon at addr.
+func Stop(addr string) error {
+	var resp StopResponse
+	return doJSON(http.MethodPost, addr, "/stop", &resp)
+}
+
+func doJSON(method, addr, path string, out any) error {
+	if addr == "" {
+		var err error
+		addr, err = DefaultAddr()
+		if err != nil {
+			return err
+		}
+	}
+
+	client, baseURL, token, err := newControlClient(addr)
+	if err != nil {
+		return err
+	}
+
+	var body io.Reader
+	if method == http.MethodPost {
+		body = bytes.NewReader(nil)
+	}
+	req, err := http.NewRequest(method, baseURL+path, body)
+	if err != nil {
+		return err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(data, &errBody) == nil && errBody.Error != "" {
+			return fmt.Errorf("control %s %s: %s (status %d)", method, path, errBody.Error, resp.StatusCode)
+		}
+		return fmt.Errorf("control %s %s: status %d", method, path, resp.StatusCode)
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("decode %s %s response: %w", method, path, err)
+		}
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

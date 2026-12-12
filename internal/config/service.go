@@ -1,0 +1,314 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	renameAttempts = 3
+	renameBackoff  = 100 * time.Millisecond
+)
+
+const defaultNoProxy = "localhost,127.0.0.1,::1"
+
+var (
+	serviceMu sync.RWMutex
+
+	proxyEnvKeys = []string{
+		"HTTP_PROXY",
+		"HTTPS_PROXY",
+		"ALL_PROXY",
+		"NO_PROXY",
+		"http_proxy",
+		"https_proxy",
+		"all_proxy",
+		"no_proxy",
+	}
+)
+
+// SetServiceProxy atomically updates path (OpenCode's service.json) so its env
+// object configures HTTP_PROXY, HTTPS_PROXY, and NO_PROXY while deleting
+// ALL_PROXY and all_proxy (which Bun would otherwise leak directly for socks5).
+// Any existing top-level JSON fields and unrelated env entries are preserved.
+// If path or its parent directories do not exist, they are created.
+func SetServiceProxy(path string, proxyAddr string) error {
+	proxyURL, err := normalizeProxyURL(proxyAddr)
+	if err != nil {
+		return err
+	}
+
+	serviceMu.Lock()
+	defer serviceMu.Unlock()
+
+	root, mode, exists, err := readServiceObject(path)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		root = make(map[string]json.RawMessage)
+		mode = 0o600
+	}
+
+	env, err := parseEnvObject(root, path)
+	if err != nil {
+		return err
+	}
+
+	rawURL, err := marshalJSONRaw(proxyURL)
+	if err != nil {
+		return err
+	}
+	rawNoProxy, err := marshalJSONRaw(defaultNoProxy)
+	if err != nil {
+		return err
+	}
+
+	env["HTTP_PROXY"] = rawURL
+	env["HTTPS_PROXY"] = rawURL
+	env["NO_PROXY"] = rawNoProxy
+	env["http_proxy"] = rawURL
+	env["https_proxy"] = rawURL
+	env["no_proxy"] = rawNoProxy
+	// Bun silently leaks socks5/ALL_PROXY directly; never leave it set.
+	delete(env, "ALL_PROXY")
+	delete(env, "all_proxy")
+	delete(env, "DO_NOT_TRACK")
+	delete(env, "OTEL_SDK_DISABLED")
+
+	rawEnv, err := marshalJSONRaw(env)
+	if err != nil {
+		return err
+	}
+	root["env"] = rawEnv
+
+	data, err := marshalIndentedJSON(root)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, mode)
+}
+
+// ClearServiceProxy atomically removes HTTP_PROXY, HTTPS_PROXY, ALL_PROXY,
+// NO_PROXY, and their lowercase variants from service.json's env object while
+// preserving all other env vars and top-level JSON fields.
+// If path does not exist, ClearServiceProxy is a no-op and returns nil.
+func ClearServiceProxy(path string) error {
+	serviceMu.Lock()
+	defer serviceMu.Unlock()
+
+	root, mode, exists, err := readServiceObject(path)
+	if err != nil {
+		return err
+	}
+	if !exists || isMissingOrNull(root["env"]) {
+		return nil
+	}
+
+	env, err := parseEnvObject(root, path)
+	if err != nil {
+		return err
+	}
+
+	changed := false
+	for _, key := range proxyEnvKeys {
+		if _, ok := env[key]; ok {
+			delete(env, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+
+	rawEnv, err := marshalJSONRaw(env)
+	if err != nil {
+		return err
+	}
+	root["env"] = rawEnv
+
+	data, err := marshalIndentedJSON(root)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, mode)
+}
+
+// ReadServiceProxy reads the proxy-related environment variables currently set
+// in service.json's env object. If path does not exist, it returns an empty map
+// and a nil error.
+func ReadServiceProxy(path string) (map[string]string, error) {
+	serviceMu.RLock()
+	defer serviceMu.RUnlock()
+
+	root, _, exists, err := readServiceObject(path)
+	if err != nil {
+		return nil, err
+	}
+	if !exists || isMissingOrNull(root["env"]) {
+		return map[string]string{}, nil
+	}
+
+	env, err := parseEnvObject(root, path)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]string)
+	for _, key := range proxyEnvKeys {
+		raw, ok := env[key]
+		if !ok || isMissingOrNull(raw) {
+			continue
+		}
+		var val string
+		if err := json.Unmarshal(raw, &val); err != nil {
+			return nil, fmt.Errorf("parse %s env.%s: %w", path, key, err)
+		}
+		out[key] = val
+	}
+	return out, nil
+}
+
+func normalizeProxyURL(proxyAddr string) (string, error) {
+	addr := strings.TrimSpace(proxyAddr)
+	if addr == "" {
+		return "", errors.New("config: proxy address must not be empty")
+	}
+	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
+		return addr, nil
+	}
+	return "http://" + addr, nil
+}
+
+func readServiceObject(path string) (map[string]json.RawMessage, os.FileMode, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, err
+	}
+
+	mode := os.FileMode(0o600)
+	if info, statErr := os.Stat(path); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+
+	// Strip optional UTF-8 BOM if a Windows editor/tool wrote one.
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, 0, true, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if root == nil {
+		return nil, 0, true, fmt.Errorf("parse %s: expected JSON object", path)
+	}
+	return root, mode, true, nil
+}
+
+func parseEnvObject(root map[string]json.RawMessage, path string) (map[string]json.RawMessage, error) {
+	rawEnv, ok := root["env"]
+	if !ok || isMissingOrNull(rawEnv) {
+		return make(map[string]json.RawMessage), nil
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(rawEnv, &env); err != nil {
+		return nil, fmt.Errorf("parse %s env: %w", path, err)
+	}
+	if env == nil {
+		return make(map[string]json.RawMessage), nil
+	}
+	return env, nil
+}
+
+func isMissingOrNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func marshalJSONRaw(v any) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(buf.Bytes())), nil
+}
+
+func marshalIndentedJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".service-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" && mode != 0 {
+		if err := os.Chmod(tmpName, mode); err != nil {
+			return err
+		}
+	}
+	if err := renameFile(os.Rename, tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// renameFile retries rename up to renameAttempts times, sleeping renameBackoff
+// between attempts. Windows can fail transiently when the destination exists
+// or is briefly locked; on other platforms the first attempt normally wins.
+func renameFile(rename func(oldPath, newPath string) error, oldPath, newPath string) error {
+	var err error
+	for attempt := 0; attempt < renameAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(renameBackoff)
+		}
+		if err = rename(oldPath, newPath); err == nil {
+			return nil
+		}
+	}
+	return err
+}

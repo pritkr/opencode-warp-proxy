@@ -2,5 +2,7 @@
 *.log
 identity.json
 opencode.jsonc.bak
+opencode-warp
+opencode-warp.exe
 windows/fleet.json
 windows/*.token

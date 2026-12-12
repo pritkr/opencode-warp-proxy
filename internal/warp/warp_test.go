@@ -1,0 +1,584 @@
+package warp
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	usqueconfig "github.com/Diniboy1123/usque/config"
+)
+
+type egressTriple struct{ v4, v6, colo string }
+
+type fakeDialer struct {
+	ep       string
+	eg       egressTriple
+	closed   atomic.Bool
+	failNext atomic.Int32 // number of upcoming DialContext calls to fail
+	mu       sync.Mutex
+	targets  []string
+}
+
+func (f *fakeDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if f.closed.Load() {
+		return nil, fmt.Errorf("dialer closed")
+	}
+	if f.failNext.Add(-1) >= 0 {
+		return nil, fmt.Errorf("stale session %s: dial failed", f.ep)
+	}
+	f.mu.Lock()
+	f.targets = append(f.targets, target)
+	f.mu.Unlock()
+	a, b := net.Pipe()
+	_ = b.Close()
+	return a, nil
+}
+
+func (f *fakeDialer) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+func (f *fakeDialer) dialed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.targets...)
+}
+
+type fakeFactory struct {
+	mu       sync.Mutex
+	created  []*fakeDialer
+	egs      []egressTriple
+	failNext atomic.Int32 // copied to each created dialer
+}
+
+func (f *fakeFactory) create(_ context.Context, ep endpoint) (sessionDialer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var eg egressTriple
+	if len(f.created) < len(f.egs) {
+		eg = f.egs[len(f.created)]
+	}
+	d := &fakeDialer{ep: ep.label, eg: eg}
+	if n := f.failNext.Load(); n > 0 {
+		d.failNext.Store(n)
+	}
+	f.created = append(f.created, d)
+	return d, nil
+}
+
+func (f *fakeFactory) snapshot() []*fakeDialer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*fakeDialer(nil), f.created...)
+}
+
+func fakeProbe(_ context.Context, d sessionDialer) (string, string, string) {
+	fd := d.(*fakeDialer)
+	return fd.eg.v4, fd.eg.v6, fd.eg.colo
+}
+
+func mkEndpoint(ip string) endpoint {
+	return endpoint{udp: &net.UDPAddr{IP: net.ParseIP(ip), Port: 443}, label: net.JoinHostPort(ip, "443")}
+}
+
+func newTestPool(ff *fakeFactory, ips ...string) *Pool {
+	eps := make([]endpoint, len(ips))
+	for i, ip := range ips {
+		eps[i] = mkEndpoint(ip)
+	}
+	return newPoolWithFactory(eps, ff.create, fakeProbe)
+}
+
+func poolWithCurrent(t *testing.T, p *Pool) *sessionState {
+	t.Helper()
+	p.createMu.Lock()
+	sess, err := p.createSessionLocked(context.Background())
+	p.createMu.Unlock()
+	if err != nil {
+		t.Fatalf("create initial session: %v", err)
+	}
+	p.mu.Lock()
+	p.current = sess
+	p.mu.Unlock()
+	return sess
+}
+
+func TestAcquireDialAndRelease(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{{v4: "203.0.113.7", colo: "DEL"}}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+
+	dial, release, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	conn, err := dial(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("DialFunc: %v", err)
+	}
+	_ = conn.Close()
+	if got := ff.snapshot()[0].dialed(); len(got) != 1 || got[0] != "example.com:443" {
+		t.Fatalf("dialed targets = %v, want [example.com:443]", got)
+	}
+	st := p.Status()
+	if len(st) != 1 || !st[0].Active || st[0].ActiveConns != 1 || st[0].EgressV4 != "203.0.113.7" || st[0].Colo != "DEL" {
+		t.Fatalf("Status after acquire = %+v", st)
+	}
+	release()
+	release() // idempotent
+	st = p.Status()
+	if st[0].ActiveConns != 0 {
+		t.Fatalf("ActiveConns after release = %d, want 0", st[0].ActiveConns)
+	}
+}
+
+func TestDialRecoveryAfterSessionFailure(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v4: "203.0.113.7", colo: "DEL"},
+		{v4: "203.0.113.9", colo: "FRA"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+	first := poolWithCurrent(t, p)
+
+	dial, release, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	ff.snapshot()[0].failNext.Store(1) // bound session is stale
+	conn, err := dial(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("DialFunc retry: %v", err)
+	}
+	_ = conn.Close()
+
+	created := ff.snapshot()
+	if len(created) != 2 {
+		t.Fatalf("created %d sessions, want 2 (initial + one rotate)", len(created))
+	}
+	if got := created[0].dialed(); len(got) != 0 {
+		t.Fatalf("old session dialed %v, want no successful dials", got)
+	}
+	if got := created[1].dialed(); len(got) != 1 || got[0] != "example.com:443" {
+		t.Fatalf("new session dialed %v, want [example.com:443]", got)
+	}
+	p.mu.Lock()
+	second := p.current
+	p.mu.Unlock()
+	if second == nil || second == first {
+		t.Fatalf("current after recovery = %v, want new session", second)
+	}
+	if first.refs.Load() != 1 || second.refs.Load() != 1 {
+		t.Fatalf("refs before release = old %d new %d, want 1/1", first.refs.Load(), second.refs.Load())
+	}
+	if created[0].closed.Load() {
+		t.Fatal("old session closed before release")
+	}
+	st := p.Status()
+	if len(st) != 2 || st[0].Active || st[0].ActiveConns != 1 || !st[1].Active || st[1].ActiveConns != 1 {
+		t.Fatalf("Status before release = %+v, want draining old (1 conn) + active new (1 conn)", st)
+	}
+	release()
+	release() // idempotent
+	if first.refs.Load() != 0 || second.refs.Load() != 0 {
+		t.Fatalf("refs after release = old %d new %d, want 0/0", first.refs.Load(), second.refs.Load())
+	}
+	if !created[0].closed.Load() {
+		t.Fatal("old session not closed after release drained it")
+	}
+	if created[1].closed.Load() {
+		t.Fatal("new session closed after release")
+	}
+	if st := p.Status(); len(st) != 1 || !st[0].Active || st[0].ActiveConns != 0 {
+		t.Fatalf("Status after release = %+v, want only new session with 0 conns", st)
+	}
+}
+
+func TestDialRecoveryFailureReturnsOriginalError(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v4: "203.0.113.7", colo: "DEL"},
+		{v4: "203.0.113.9", colo: "FRA"},
+	}}
+	ff.failNext.Store(1) // every created dialer fails its first dial
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+	first := poolWithCurrent(t, p)
+
+	dial, release, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	if _, err := dial(context.Background(), "tcp", "example.com:443"); err == nil {
+		t.Fatal("DialFunc succeeded, want error when all sessions fail dial")
+	} else if !strings.Contains(err.Error(), "192.0.2.1:443") {
+		t.Fatalf("DialFunc error = %q, want original bound-session error (192.0.2.1:443)", err)
+	}
+	created := ff.snapshot()
+	if len(created) != 2 {
+		t.Fatalf("created %d sessions, want 2 (initial + one rotate candidate, no retry loop)", len(created))
+	}
+	p.mu.Lock()
+	cur := p.current
+	p.mu.Unlock()
+	if cur == nil || cur == first {
+		t.Fatalf("current after failed recovery = %v, want newest session", cur)
+	}
+	if first.refs.Load() != 1 || cur.refs.Load() != 0 {
+		t.Fatalf("refs before release = old %d new %d, want 1/0 (failed recovery ref released immediately)", first.refs.Load(), cur.refs.Load())
+	}
+	if ff.snapshot()[0].closed.Load() {
+		t.Fatal("old session closed before release")
+	}
+	release()
+	if first.refs.Load() != 0 || cur.refs.Load() != 0 {
+		t.Fatalf("refs after release = old %d new %d, want 0/0", first.refs.Load(), cur.refs.Load())
+	}
+	if !ff.snapshot()[0].closed.Load() {
+		t.Fatal("old session not closed after release drained it")
+	}
+	if st := p.Status(); len(st) != 1 || st[0].ActiveConns != 0 {
+		t.Fatalf("Status after release = %+v, want only new session with 0 conns", st)
+	}
+	if got := len(ff.snapshot()); got != 2 {
+		t.Fatalf("created %d sessions after release, want 2", got)
+	}
+}
+
+func TestDialNoRotateOnContextCancel(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v4: "203.0.113.7", colo: "DEL"},
+		{v4: "203.0.113.9", colo: "FRA"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+	first := poolWithCurrent(t, p)
+
+	dial, release, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	ff.snapshot()[0].failNext.Store(1) // would fail even without cancellation
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn, err := dial(ctx, "tcp", "example.com:443")
+	if err == nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		t.Fatal("DialFunc with cancelled ctx succeeded, want error")
+	}
+	if conn != nil {
+		t.Fatalf("conn = %v, want nil on cancelled dial", conn)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("DialFunc error = %v, want context.Canceled", err)
+	}
+	if got := len(ff.snapshot()); got != 1 {
+		t.Fatalf("created %d sessions after cancelled dial, want 1 (no rotate)", got)
+	}
+	if got := first.refs.Load(); got != 1 {
+		t.Fatalf("bound session refs = %d before release, want 1", got)
+	}
+	release()
+	if got := first.refs.Load(); got != 0 {
+		t.Fatalf("bound session refs = %d after release, want 0", got)
+	}
+	if ff.snapshot()[0].closed.Load() {
+		t.Fatal("session closed after release; it is still current, not draining")
+	}
+	if st := p.Status(); len(st) != 1 || !st[0].Active || st[0].ActiveConns != 0 {
+		t.Fatalf("Status after release = %+v, want current session with 0 conns", st)
+	}
+}
+
+func TestRotateDrainsOldAfterRelease(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v4: "203.0.113.7", colo: "DEL"},
+		{v4: "203.0.113.9", colo: "FRA"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+	poolWithCurrent(t, p)
+
+	_, release, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	info, err := p.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if !info.Active || info.EgressV4 != "203.0.113.9" {
+		t.Fatalf("Rotate info = %+v", info)
+	}
+	st := p.Status()
+	if len(st) != 2 {
+		t.Fatalf("Status len = %d, want 2 (draining old + new)", len(st))
+	}
+	if st[0].Active {
+		t.Fatalf("old session still Active: %+v", st[0])
+	}
+	if ff.snapshot()[0].closed.Load() {
+		t.Fatal("old session closed while conn held")
+	}
+	release()
+	if !ff.snapshot()[0].closed.Load() {
+		t.Fatal("old session not closed after release")
+	}
+	if st = p.Status(); len(st) != 1 {
+		t.Fatalf("Status len after drain = %d, want 1", len(st))
+	}
+}
+
+func TestRotateSkipsDuplicateEgress(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v4: "203.0.113.7", colo: "DEL"},
+		{v4: "203.0.113.7", colo: "DEL"}, // duplicate via ep2: discard
+		{v4: "203.0.113.9", colo: "FRA"}, // new egress via ep3: accept
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2", "192.0.2.3")
+	defer func() { _ = p.Close() }()
+	poolWithCurrent(t, p)
+
+	info, err := p.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if info.EgressV4 != "203.0.113.9" || info.Endpoint != "192.0.2.3:443" {
+		t.Fatalf("Rotate info = %+v, want v4 203.0.113.9 via ep3", info)
+	}
+	created := ff.snapshot()
+	if len(created) != 3 {
+		t.Fatalf("created %d sessions, want 3", len(created))
+	}
+	if !created[1].closed.Load() {
+		t.Fatal("duplicate-egress candidate was not closed")
+	}
+	if st := p.Status(); len(st) != 1 {
+		t.Fatalf("Status len = %d, want 1", len(st))
+	}
+}
+
+func TestRotateAcceptsUnverifiedAsLastResort(t *testing.T) {
+	ff := &fakeFactory{} // all probes return empty egress
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+	poolWithCurrent(t, p)
+
+	info, err := p.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if !info.Active {
+		t.Fatalf("Rotate info not Active: %+v", info)
+	}
+	if st := p.Status(); len(st) != 1 {
+		t.Fatalf("Status len = %d, want 1", len(st))
+	}
+}
+
+func TestCloseIdempotentAndAcquireAfterClose(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{{v4: "203.0.113.7", colo: "DEL"}}}
+	p := newTestPool(ff, "192.0.2.1")
+	poolWithCurrent(t, p)
+	if _, _, err := p.Acquire(context.Background()); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if !ff.snapshot()[0].closed.Load() {
+		t.Fatal("session dialer not closed")
+	}
+	if _, _, err := p.Acquire(context.Background()); err == nil {
+		t.Fatal("Acquire after Close succeeded, want error")
+	}
+	if _, err := p.Rotate(context.Background()); err == nil {
+		t.Fatal("Rotate after Close succeeded, want error")
+	}
+	if st := p.Status(); len(st) != 0 {
+		t.Fatalf("Status after Close len = %d, want 0", len(st))
+	}
+}
+
+func TestConcurrentAcquireRotateClose(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v4: "203.0.113.7", colo: "DEL"},
+		{v4: "203.0.113.9", colo: "FRA"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	poolWithCurrent(t, p)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				dial, release, err := p.Acquire(context.Background())
+				if err != nil {
+					return
+				}
+				if conn, derr := dial(context.Background(), "tcp", "example.com:443"); derr == nil {
+					_ = conn.Close()
+				}
+				release()
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			if _, err := p.Rotate(context.Background()); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			_ = p.Status()
+		}
+	}()
+
+	time.Sleep(400 * time.Millisecond)
+	stop.Store(true)
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+
+	if _, _, err := p.Acquire(context.Background()); err == nil {
+		t.Fatal("Acquire after Close succeeded, want error")
+	}
+	if _, err := p.Rotate(context.Background()); err == nil {
+		t.Fatal("Rotate after Close succeeded, want error")
+	}
+	if st := p.Status(); len(st) != 0 {
+		t.Fatalf("Status after Close len = %d, want 0", len(st))
+	}
+}
+
+func TestParseTrace(t *testing.T) {
+	v4, v6, colo := parseTrace("fl=1\nip=203.0.113.7\ncolo=LHR\ntls=TLSv1.3\n")
+	if v4 != "203.0.113.7" || v6 != "" || colo != "LHR" {
+		t.Fatalf("parseTrace v4 = %q %q %q", v4, v6, colo)
+	}
+	v4, v6, colo = parseTrace("ip=2606:4700:4700::1001\ncolo=FRA\n")
+	if v4 != "" || v6 != "2606:4700:4700::1001" || colo != "FRA" {
+		t.Fatalf("parseTrace v6 = %q %q %q", v4, v6, colo)
+	}
+}
+
+func TestEgressDiffers(t *testing.T) {
+	base := SessionInfo{EgressV4: "203.0.113.7", EgressV6: "2606:4700:4700::1", Colo: "DEL"}
+	cases := []struct {
+		name string
+		b    SessionInfo
+		want bool
+	}{
+		{"same", SessionInfo{EgressV4: "203.0.113.7", EgressV6: "2606:4700:4700::99", Colo: "DEL"}, false},
+		{"diff v4", SessionInfo{EgressV4: "203.0.113.8", EgressV6: base.EgressV6, Colo: "DEL"}, true},
+		{"diff colo", SessionInfo{EgressV4: base.EgressV4, EgressV6: base.EgressV6, Colo: "FRA"}, true},
+		{"diff v6 /64", SessionInfo{EgressV4: base.EgressV4, EgressV6: "2606:4700:4701::1", Colo: "DEL"}, true},
+		{"empty other", SessionInfo{}, false},
+	}
+	for _, tc := range cases {
+		if got := egressDiffers(base, tc.b); got != tc.want {
+			t.Errorf("%s: egressDiffers = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestParseEndpointIP(t *testing.T) {
+	cases := map[string]string{
+		"162.159.198.1:0":               "162.159.198.1",
+		"162.159.198.1:443":             "162.159.198.1",
+		"162.159.198.1":                 "162.159.198.1",
+		"[2606:4700:4700::1001]:0":      "2606:4700:4700::1001",
+		"[2606:4700:4700::1001]:443":    "2606:4700:4700::1001",
+		"2606:4700:4700::1001":          "2606:4700:4700::1001",
+		"engage.cloudflareclient.com:0": "engage.cloudflareclient.com",
+	}
+	for in, want := range cases {
+		if got := parseEndpointIP(in); got != want {
+			t.Errorf("parseEndpointIP(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestProfileSaveLoadRoundtrip(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+	cfg := usqueconfig.Config{
+		PrivateKey:     base64.StdEncoding.EncodeToString(privDER),
+		EndpointV4:     "162.159.198.1",
+		EndpointV6:     "2606:4700:4700::1001",
+		EndpointPubKey: string(pemBytes),
+		ID:             "device-123",
+		AccessToken:    "token-abc",
+		IPv4:           "172.16.0.2",
+		IPv6:           "2606:4700:4700::2",
+	}
+	path := filepath.Join(t.TempDir(), "sub", "warp.json")
+	if err := saveProfile(path, cfg); err != nil {
+		t.Fatalf("saveProfile: %v", err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("profile mode = %o, want 600", fi.Mode().Perm())
+	}
+	idn, err := loadOrRegisterIdentity(path)
+	if err != nil {
+		t.Fatalf("loadOrRegisterIdentity: %v", err)
+	}
+	if idn.cfg.ID != "device-123" || idn.priv == nil || idn.peer == nil {
+		t.Fatalf("identity = %+v priv=%v peer=%v", idn.cfg.ID, idn.priv != nil, idn.peer != nil)
+	}
+	eps := buildEndpoints(idn.cfg)
+	if len(eps) != 2 || eps[0].label != "162.159.198.1:443" {
+		t.Fatalf("endpoints = %+v", eps)
+	}
+}
