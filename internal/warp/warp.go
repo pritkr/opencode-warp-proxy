@@ -175,22 +175,87 @@ type Pool struct {
 	endpoints           []endpoint
 	chainedEndpoints    []endpoint
 	chainedIdx          int
-	upstreamCooldown    map[string]time.Time
-	upstreamDeadUntil   map[string]time.Time
+	cooldowns           map[string]time.Time
+	coloHits            map[string][]time.Time
 	upstreamFails       map[string]int
 	factory             sessionFactory
 	probe               probeFunc
 	closed              bool
-	directCooldownUntil time.Time
-	v6Cooldown          map[string]time.Time
-	coloCooldown        map[string]time.Time
-	endpointCooldown    map[string]time.Time
 	tlsCfg              *tls.Config
 	masqueTCPEP         *net.TCPAddr
 	localColo           string
 	upstreamsPath       string
 	lastUpstreamsMod    time.Time
 	curateMu            sync.Mutex
+}
+
+func (p *Pool) coolLocked(key string, ttl time.Duration, now time.Time) {
+	if key == "" || ttl <= 0 {
+		return
+	}
+	if p.cooldowns == nil {
+		p.cooldowns = make(map[string]time.Time)
+	}
+	p.cooldowns[key] = now.Add(ttl)
+}
+
+func (p *Pool) isCooledLocked(key string, now time.Time) bool {
+	if key == "" || p.cooldowns == nil {
+		return false
+	}
+	until, ok := p.cooldowns[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(p.cooldowns, key)
+		return false
+	}
+	return true
+}
+
+func (p *Pool) clearCooldownPrefixLocked(prefix string, keep map[string]struct{}) {
+	for k := range p.cooldowns {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		raw := strings.TrimPrefix(k, prefix)
+		if _, ok := keep[raw]; !ok {
+			delete(p.cooldowns, k)
+		}
+	}
+}
+
+const (
+	coloQuotaWindow    = 24 * time.Hour
+	coloQuotaThreshold = 100
+	coloCooldownTTL    = 30 * time.Minute
+)
+
+func (p *Pool) recordColoQuotaHitLocked(colo string, now time.Time) {
+	if colo == "" {
+		return
+	}
+	if p.coloHits == nil {
+		p.coloHits = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-coloQuotaWindow)
+	hits := p.coloHits[colo]
+	keep := 0
+	for keep < len(hits) && hits[keep].Before(cutoff) {
+		keep++
+	}
+	if keep > 0 {
+		hits = append(hits[:0], hits[keep:]...)
+	}
+	hits = append(hits, now)
+	if len(hits) >= coloQuotaThreshold {
+		p.coolLocked("colo:"+colo, coloCooldownTTL, now)
+		if len(hits) > coloQuotaThreshold {
+			hits = hits[len(hits)-coloQuotaThreshold:]
+		}
+	}
+	p.coloHits[colo] = hits
 }
 
 // NewPool loads (or registers, non-interactively) the WARP profile at
@@ -209,12 +274,37 @@ func NewPool(ctx context.Context, configPath string) (*Pool, error) {
 		return nil, fmt.Errorf("prepare TLS: %w", err)
 	}
 	eps := buildEndpoints(idn.cfg)
-	eps = append(eps, endpoint{direct: true, label: "direct", transport: "direct"})
+	if os.Getenv("OPENCODE_WARP_ALLOW_DIRECT") == "1" || len(eps) == 0 {
+		eps = append(eps, endpoint{direct: true, label: "direct", transport: "direct"})
+	}
 	if len(eps) == 0 {
 		return nil, fmt.Errorf("no usable endpoints in profile")
 	}
 	pool := newPoolWithFactory(eps, realFactory(tlsCfg, idn), probeEgress)
 	pool.bgEnabled = true
+	pool.tlsCfg = tlsCfg
+	pool.masqueTCPEP = masqueTCPEndpoint(idn)
+	if upPath, err := UpstreamsFilePath(); err == nil {
+		pool.upstreamsPath = upPath
+		if st, err := os.Stat(upPath); err == nil {
+			pool.lastUpstreamsMod = st.ModTime()
+		}
+	}
+	// Seed cached upstreams synchronously so OPENCODE_WARP_PREFER_UPSTREAMS=1
+	// starts directly on warp-over-proxy before background re-curation finishes.
+	if raw := LoadUpstreamList(pool.upstreamsPath); len(raw) > 0 {
+		chained := make([]endpoint, 0, len(raw))
+		for _, u := range raw {
+			chained = append(chained, endpoint{
+				tcp:       pool.masqueTCPEP,
+				label:     "warp+" + redactProxyLabel(u),
+				transport: "warp-over-proxy",
+				upstream:  u,
+				chained:   true,
+			})
+		}
+		pool.chainedEndpoints = chained
+	}
 	pool.createMu.Lock()
 	sess, err := pool.createSessionLocked(ctx)
 	pool.createMu.Unlock()
@@ -225,14 +315,8 @@ func NewPool(ctx context.Context, configPath string) (*Pool, error) {
 	pool.active = []*sessionState{sess}
 	pool.mu.Unlock()
 
-	pool.tlsCfg = tlsCfg
-	pool.masqueTCPEP = masqueTCPEndpoint(idn)
-	pool.localColo = sess.info.Colo
-	if upPath, err := UpstreamsFilePath(); err == nil {
-		pool.upstreamsPath = upPath
-		if st, err := os.Stat(upPath); err == nil {
-			pool.lastUpstreamsMod = st.ModTime()
-		}
+	if sess.upstream == "" {
+		pool.localColo = sess.info.Colo
 	}
 	pool.startBackground()
 	return pool, nil
@@ -342,8 +426,8 @@ func (p *Pool) reCurateOnce() {
 		if !p.closed {
 			p.chainedEndpoints = nil
 			p.chainedIdx = 0
-			p.upstreamCooldown = nil
-			p.upstreamDeadUntil = nil
+			p.clearCooldownPrefixLocked("up:", nil)
+			p.clearCooldownPrefixLocked("dead:", nil)
 			p.upstreamFails = nil
 		}
 		p.mu.Unlock()
@@ -392,16 +476,8 @@ func (p *Pool) reCurateOnce() {
 	if !p.closed {
 		p.chainedEndpoints = chained
 		p.chainedIdx = 0
-		for k := range p.upstreamCooldown {
-			if _, ok := keep[k]; !ok {
-				delete(p.upstreamCooldown, k)
-			}
-		}
-		for k := range p.upstreamDeadUntil {
-			if _, ok := keep[k]; !ok {
-				delete(p.upstreamDeadUntil, k)
-			}
-		}
+		p.clearCooldownPrefixLocked("up:", keep)
+		p.clearCooldownPrefixLocked("dead:", keep)
 		for k := range p.upstreamFails {
 			if _, ok := keep[k]; !ok {
 				delete(p.upstreamFails, k)
@@ -409,6 +485,7 @@ func (p *Pool) reCurateOnce() {
 		}
 	}
 	p.mu.Unlock()
+	p.triggerWake()
 
 	if os.Getenv("OPENCODE_WARP_AUTO_PRUNE") == "1" && p.upstreamsPath != "" {
 		if fileOnly := LoadUpstreamFileOnly(p.upstreamsPath); len(fileOnly) > 0 {
@@ -433,7 +510,7 @@ func (p *Pool) reCurateOnce() {
 
 func newPoolWithFactory(eps []endpoint, factory sessionFactory, probe probeFunc) *Pool {
 	minA, maxA := poolBoundsFromEnv()
-	standby := 3
+	standby := 1
 	if maxA <= 1 {
 		standby = 1
 	}
@@ -452,7 +529,7 @@ func newPoolWithFactory(eps []endpoint, factory sessionFactory, probe probeFunc)
 }
 
 func poolBoundsFromEnv() (int, int) {
-	minA, maxA := 1, 8
+	minA, maxA := 1, 4
 	if v := strings.TrimSpace(os.Getenv("OPENCODE_WARP_POOL_SIZE")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
 			maxA = n
@@ -612,8 +689,8 @@ func (p *Pool) localV6ExhaustedLocked() bool {
 	}
 	now := time.Now()
 	activeCool := 0
-	for _, until := range p.v6Cooldown {
-		if now.Before(until) {
+	for k, until := range p.cooldowns {
+		if strings.HasPrefix(k, "v6:") && now.Before(until) {
 			activeCool++
 		}
 	}
@@ -646,18 +723,14 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 		for off := range n {
 			idx := (start + off) % n
 			cand := p.chainedEndpoints[idx]
-			if until, ok := p.upstreamDeadUntil[cand.upstream]; ok && now.Before(until) {
+			if p.isCooledLocked("dead:"+cand.upstream, now) {
 				continue
 			}
-			if pass < 3 {
-				if until, ok := p.upstreamCooldown[cand.upstream]; ok && now.Before(until) {
-					continue
-				}
+			if pass < 3 && p.isCooledLocked("up:"+cand.upstream, now) {
+				continue
 			}
-			if pass < 2 && cand.colo != "" {
-				if until, ok := p.coloCooldown[cand.colo]; ok && now.Before(until) {
-					continue
-				}
+			if pass < 2 && cand.colo != "" && p.isCooledLocked("colo:"+cand.colo, now) {
+				continue
 			}
 			if pass == 0 && cand.colo != "" && activeColos[cand.colo] {
 				continue
@@ -675,12 +748,6 @@ func (p *Pool) quarantineUpstream(rawURL string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.upstreamCooldown == nil {
-		p.upstreamCooldown = make(map[string]time.Time)
-	}
-	if p.upstreamDeadUntil == nil {
-		p.upstreamDeadUntil = make(map[string]time.Time)
-	}
 	if p.upstreamFails == nil {
 		p.upstreamFails = make(map[string]int)
 	}
@@ -693,9 +760,9 @@ func (p *Pool) quarantineUpstream(rawURL string) {
 	case fails >= 3:
 		backoff = 30 * time.Minute
 	}
-	until := time.Now().Add(backoff)
-	p.upstreamCooldown[rawURL] = until
-	p.upstreamDeadUntil[rawURL] = until
+	now := time.Now()
+	p.coolLocked("up:"+rawURL, backoff, now)
+	p.coolLocked("dead:"+rawURL, backoff, now)
 }
 
 func (p *Pool) pickLocalEndpointLocked(now time.Time) endpoint {
@@ -703,13 +770,13 @@ func (p *Pool) pickLocalEndpointLocked(now time.Time) endpoint {
 	for range len(p.endpoints) {
 		cand := p.endpoints[p.epIdx%len(p.endpoints)]
 		p.epIdx++
-		if until, ok := p.endpointCooldown[cand.label]; ok && now.Before(until) {
+		if p.isCooledLocked("ep:"+cand.label, now) {
 			continue
 		}
 		if fallback.label == "" {
 			fallback = cand
 		}
-		if cand.direct && now.Before(p.directCooldownUntil) {
+		if cand.direct && p.isCooledLocked("direct", now) {
 			continue
 		}
 		return cand
@@ -771,10 +838,7 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 	if p.bgEnabled && v4 == "" && v6 == "" && colo == "" {
 		_ = dialer.Close()
 		p.mu.Lock()
-		if p.endpointCooldown == nil {
-			p.endpointCooldown = make(map[string]time.Time)
-		}
-		p.endpointCooldown[ep.label] = time.Now().Add(30 * time.Minute)
+		p.coolLocked("ep:"+ep.label, 30*time.Minute, time.Now())
 		nextEP := p.pickLocalEndpointLocked(time.Now())
 		p.mu.Unlock()
 		if nextEP.label == ep.label {
@@ -857,7 +921,7 @@ func (p *Pool) pickLeastLoadedLocked() *sessionState {
 			continue
 		}
 		cool := (s.info.EgressV6 != "" && p.isV6CooledDownLocked(s.info.EgressV6)) ||
-			(s.info.Transport == "direct" && time.Now().Before(p.directCooldownUntil))
+			(s.info.Transport == "direct" && p.isCooledLocked("direct", time.Now()))
 		refs := s.refs.Load()
 		if best == nil || (!cool && bestCool) || (cool == bestCool && refs < bestRefs) {
 			best = s
@@ -1047,7 +1111,7 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 			return nil, err
 		}
 		if stillActive {
-			if _, _, rerr := p.rotateSlot(ctx, sess, key); rerr != nil {
+			if _, _, rerr := p.rotateSlot(ctx, sess, key, false); rerr != nil {
 				return nil, err
 			}
 		}
@@ -1088,6 +1152,16 @@ func (p *Pool) Rotate(ctx context.Context) (SessionInfo, error) {
 // concurrent caller, RotateKey rebinds key to the replacement and returns
 // debounced=true without disrupting other active slots.
 func (p *Pool) RotateKey(ctx context.Context, key string) (SessionInfo, bool, error) {
+	return p.rotateKey(ctx, key, true)
+}
+
+// FailoverKey rotates away from a stalled or broken session for key after a
+// pre-response dial failure without burning IPv6 or colo quota cooldowns.
+func (p *Pool) FailoverKey(ctx context.Context, key string) {
+	_, _, _ = p.rotateKey(ctx, key, false)
+}
+
+func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (SessionInfo, bool, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1138,7 +1212,7 @@ func (p *Pool) RotateKey(ctx context.Context, key string) (SessionInfo, bool, er
 		}
 	}
 	p.mu.Unlock()
-	return p.rotateSlot(ctx, target, key)
+	return p.rotateSlot(ctx, target, key, quotaHit)
 }
 
 func (p *Pool) popStandbyLocked(prev *sessionState) *sessionState {
@@ -1167,7 +1241,7 @@ func (p *Pool) popStandbyLocked(prev *sessionState) *sessionState {
 	return chosen
 }
 
-func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string) (SessionInfo, bool, error) {
+func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool) (SessionInfo, bool, error) {
 	enteredAt := time.Now()
 	p.createMu.Lock()
 	defer p.createMu.Unlock()
@@ -1200,44 +1274,36 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string) (
 		}
 	}
 	now := time.Now()
-	if prev != nil && prev.info.Transport == "direct" {
-		p.directCooldownUntil = now.Add(2 * time.Minute)
-	}
 	if prev != nil && prev.upstream != "" {
-		if p.upstreamCooldown == nil {
-			p.upstreamCooldown = make(map[string]time.Time)
-		}
-		p.upstreamCooldown[prev.upstream] = now.Add(10 * time.Second)
-		if prev.info.Colo != "" {
-			if p.coloCooldown == nil {
-				p.coloCooldown = make(map[string]time.Time)
-			}
-			p.coloCooldown[prev.info.Colo] = now.Add(2 * time.Minute)
-		}
-		if prev.epColo != "" && prev.epColo != prev.info.Colo {
-			if p.coloCooldown == nil {
-				p.coloCooldown = make(map[string]time.Time)
-			}
-			p.coloCooldown[prev.epColo] = now.Add(2 * time.Minute)
-		}
+		p.coolLocked("up:"+prev.upstream, 10*time.Second, now)
 	}
-	if prev != nil && prev.info.EgressV6 != "" {
-		if p.v6Cooldown == nil {
-			p.v6Cooldown = make(map[string]time.Time)
+	if quotaHit && prev != nil {
+		if prev.info.Transport == "direct" {
+			p.coolLocked("direct", 2*time.Minute, now)
 		}
-		p.v6Cooldown[v6Prefix40(prev.info.EgressV6)] = now.Add(30 * time.Minute)
+		if prev.upstream != "" {
+			if prev.info.Colo != "" {
+				p.recordColoQuotaHitLocked(prev.info.Colo, now)
+			}
+			if prev.epColo != "" && prev.epColo != prev.info.Colo {
+				p.recordColoQuotaHitLocked(prev.epColo, now)
+			}
+		}
+		if prev.info.EgressV6 != "" {
+			p.coolLocked("v6:"+v6Prefix64(prev.info.EgressV6), 30*time.Minute, now)
+		}
 	}
 	cand := p.popStandbyLocked(prev)
+	attempts := 2 * len(p.endpoints)
+	if p.localV6ExhaustedLocked() && len(p.chainedEndpoints) > 0 {
+		attempts = 2
+	}
+	if attempts < 2 {
+		attempts = 2
+	}
 	p.mu.Unlock()
 
 	if cand == nil {
-		attempts := 2 * len(p.endpoints)
-		if p.localV6ExhaustedLocked() && len(p.chainedEndpoints) > 0 {
-			attempts = 2
-		}
-		if attempts < 2 {
-			attempts = 2
-		}
 		for i := range attempts {
 			if err := ctx.Err(); err != nil {
 				return SessionInfo{}, false, err
@@ -1489,20 +1555,7 @@ func (p *Pool) isV6CooledDownLocked(v6 string) bool {
 	if v6 == "" {
 		return false
 	}
-	until, ok := p.v6Cooldown[v6Prefix40(v6)]
-	return ok && time.Now().Before(until)
-}
-
-func v6Prefix40(s string) string {
-	ip := net.ParseIP(s)
-	if ip == nil {
-		return s
-	}
-	b := ip.To16()
-	if len(b) < 5 {
-		return s
-	}
-	return hex.EncodeToString(b[:5])
+	return p.isCooledLocked("v6:"+v6Prefix64(v6), time.Now())
 }
 
 func v6Prefix64(s string) string {

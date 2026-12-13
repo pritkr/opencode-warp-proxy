@@ -75,10 +75,9 @@ func TestTieredEscalationAndUpstreamQuarantine(t *testing.T) {
 
 	// Seed 2 exhausted DEL /32 blocks and 2 chained endpoints where the first fails.
 	p.mu.Lock()
-	p.v6Cooldown = map[string]time.Time{
-		v6Prefix40("2a09:bac1:1::1"): time.Now().Add(time.Minute),
-		v6Prefix40("2a09:bac5:1::1"): time.Now().Add(time.Minute),
-	}
+	now := time.Now()
+	p.coolLocked("v6:"+v6Prefix64("2a09:bac1:1::1"), time.Minute, now)
+	p.coolLocked("v6:"+v6Prefix64("2a09:bac5:1::1"), time.Minute, now)
 	p.chainedEndpoints = []endpoint{
 		{label: "bad(FRA)", transport: "warp-over-proxy", upstream: "socks5://bad:1080", chained: true},
 		{label: "good(SIN)", transport: "warp-over-proxy", upstream: "socks5://good:1080", chained: true},
@@ -106,10 +105,10 @@ func TestTieredEscalationAndUpstreamQuarantine(t *testing.T) {
 
 	// Verify bad(FRA) is in quarantine.
 	p.mu.Lock()
-	until := p.upstreamCooldown["socks5://bad:1080"]
+	cooled := p.isCooledLocked("up:socks5://bad:1080", time.Now())
 	p.mu.Unlock()
-	if !time.Now().Before(until) {
-		t.Fatal("expected bad(FRA) to be quarantined in upstreamCooldown")
+	if !cooled {
+		t.Fatal("expected bad(FRA) to be quarantined in cooldowns")
 	}
 
 	// If good(SIN) is also quarantined, createSessionLocked falls back to Tier 0.
@@ -185,5 +184,66 @@ func TestReCurateOncePreservesOnBlipAndClearsOnEmpty(t *testing.T) {
 	p.mu.Unlock()
 	if cleared != 0 {
 		t.Fatalf("chainedEndpoints len = %d after empty file, want 0", cleared)
+	}
+}
+
+func TestCooldownPolicy64AndRareColo(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac1:3680:7a00::1", colo: "DEL"},
+		{v6: "2a09:bac1:36a0:128::1", colo: "BOM"},
+	}}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	// 1. /64 granularity: DEL (3680:7a00) and BOM (36a0:128) share /40 (2a09:bac1:36)
+	//    but must NOT collide at /64.
+	p.mu.Lock()
+	p.coolLocked("v6:"+v6Prefix64("2a09:bac1:3680:7a00::1"), time.Minute, time.Now())
+	delCooled := p.isV6CooledDownLocked("2a09:bac1:3680:7a00::99")
+	bomCooled := p.isV6CooledDownLocked("2a09:bac1:36a0:128::1")
+	p.mu.Unlock()
+	if !delCooled {
+		t.Fatal("expected DEL /64 to be cooled")
+	}
+	if bomCooled {
+		t.Fatal("BOM /64 must not be cooled by DEL /64")
+	}
+
+	// 2. FailoverKey (dial failure) must not cool v6: or colo:.
+	_, rel, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	rel()
+	p.mu.Lock()
+	p.active[0].upstream = "socks5://proxy:1080"
+	p.active[0].info.Colo = "SIN"
+	p.active[0].info.EgressV6 = "2a09:bac5:3a00:18d2::1"
+	p.mu.Unlock()
+	p.FailoverKey(context.Background(), "")
+	p.mu.Lock()
+	upCool := p.isCooledLocked("up:socks5://proxy:1080", time.Now())
+	v6Cool := p.isV6CooledDownLocked("2a09:bac5:3a00:18d2::1")
+	coloCool := p.isCooledLocked("colo:SIN", time.Now())
+	p.mu.Unlock()
+	if !upCool || v6Cool || coloCool {
+		t.Fatalf("FailoverKey cooldown mismatch: up=%v v6=%v colo=%v (want true,false,false)", upCool, v6Cool, coloCool)
+	}
+
+	// 3. Rare colo cooldown: 99 hits must NOT cool; 100th hit within 24h cools.
+	now := time.Now()
+	p.mu.Lock()
+	for i := range coloQuotaThreshold - 1 {
+		p.recordColoQuotaHitLocked("SIN", now.Add(time.Duration(i)*time.Millisecond))
+	}
+	before := p.isCooledLocked("colo:SIN", now.Add(time.Second))
+	p.recordColoQuotaHitLocked("SIN", now.Add(time.Second))
+	after := p.isCooledLocked("colo:SIN", now.Add(2*time.Second))
+	p.mu.Unlock()
+	if before {
+		t.Fatal("colo:SIN cooled before reaching 100 quota hits")
+	}
+	if !after {
+		t.Fatal("colo:SIN should cool at 100 quota hits within 24h")
 	}
 }

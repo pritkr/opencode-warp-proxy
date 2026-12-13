@@ -24,6 +24,8 @@ import (
 // DefaultAddr is the loopback listen address used when none is configured.
 const DefaultAddr = "127.0.0.1:8118"
 
+const defaultDialTimeout = 5 * time.Second
+
 // DialFunc dials host:port through a pooled session.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
@@ -38,10 +40,17 @@ type KeyedPool interface {
 	AcquireFor(ctx context.Context, key string) (DialFunc, func(), error)
 }
 
+// FailoverPool is an optional extension of Pool that rotates away from a
+// stalled or broken session when an initial dial fails before response headers.
+type FailoverPool interface {
+	FailoverKey(ctx context.Context, key string)
+}
+
 // Server serves HTTP proxy requests.
 type Server struct {
-	pool Pool
-	addr string
+	pool        Pool
+	addr        string
+	dialTimeout time.Duration
 
 	mu     sync.Mutex
 	ln     net.Listener
@@ -262,33 +271,82 @@ func (s *Server) dialTarget(ctx context.Context, target string) (net.Conn, func(
 }
 
 func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Conn, func(), error) {
+	timeout := s.dialTimeout
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
 	if bypass(target) {
-		d := net.Dialer{Timeout: 5 * time.Second}
+		d := net.Dialer{Timeout: timeout}
 		conn, err := d.DialContext(ctx, "tcp", target)
 		return conn, nil, err
 	}
 	if s.pool == nil {
 		return nil, nil, fmt.Errorf("no warp pool configured")
 	}
-	var (
-		dial    DialFunc
-		release func()
-		err     error
-	)
-	if kp, ok := s.pool.(KeyedPool); ok {
-		dial, release, err = kp.AcquireFor(ctx, key)
-	} else {
-		dial, release, err = s.pool.Acquire(ctx)
+	acquire := func() (DialFunc, func(), error) {
+		if kp, ok := s.pool.(KeyedPool); ok {
+			return kp.AcquireFor(ctx, key)
+		}
+		return s.pool.Acquire(ctx)
 	}
-	if err != nil {
-		return nil, nil, err
-	}
-	conn, err := dial(ctx, "tcp", target)
-	if err != nil {
+	for attempt := range 2 {
+		dial, release, err := acquire()
+		if err != nil {
+			return nil, nil, err
+		}
+		dialCtx, dialCancel := context.WithCancel(ctx)
+		type dialRes struct {
+			conn net.Conn
+			err  error
+		}
+		ch := make(chan dialRes, 1)
+		go func() {
+			c, derr := dial(dialCtx, "tcp", target)
+			ch <- dialRes{c, derr}
+		}()
+		timer := time.NewTimer(timeout)
+		var conn net.Conn
+		select {
+		case res := <-ch:
+			timer.Stop()
+			conn, err = res.conn, res.err
+		case <-timer.C:
+			dialCancel()
+			res := <-ch
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
+			err = fmt.Errorf("proxy dial timeout after %s", timeout)
+		case <-ctx.Done():
+			timer.Stop()
+			dialCancel()
+			res := <-ch
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
+			err = ctx.Err()
+		}
+		if err == nil {
+			wrappedRelease := func() {
+				dialCancel()
+				release()
+			}
+			return conn, wrappedRelease, nil
+		}
+		dialCancel()
+		if attempt == 0 && ctx.Err() == nil {
+			if fp, ok := s.pool.(FailoverPool); ok {
+				failCtx, failCancel := context.WithTimeout(ctx, 15*time.Second)
+				fp.FailoverKey(failCtx, key)
+				failCancel()
+				release()
+				continue
+			}
+		}
 		release()
 		return nil, nil, err
 	}
-	return conn, release, nil
+	return nil, nil, fmt.Errorf("proxy dial failed")
 }
 
 func proxyAuthUser(hdr string) string {

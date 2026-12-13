@@ -318,3 +318,78 @@ func TestPlainHTTPOriginForm400(t *testing.T) {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
 }
+
+type failoverFakePool struct {
+	mu       sync.Mutex
+	failed   bool
+	failover int
+	goodAddr string
+}
+
+func (f *failoverFakePool) Acquire(ctx context.Context) (DialFunc, func(), error) {
+	return f.AcquireFor(ctx, "")
+}
+
+func (f *failoverFakePool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), error) {
+	f.mu.Lock()
+	shouldFail := !f.failed
+	f.mu.Unlock()
+	if shouldFail {
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, fmt.Errorf("stalled upstream")
+		}, func() {}, nil
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, f.goodAddr)
+	}, func() {}, nil
+}
+
+func (f *failoverFakePool) FailoverKey(ctx context.Context, key string) {
+	f.mu.Lock()
+	f.failed = true
+	f.failover++
+	f.mu.Unlock()
+}
+
+func TestConnectFailoverRetry(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = echoLn.Close() }()
+	go func() {
+		c, err := echoLn.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _ = io.Copy(c, c)
+	}()
+
+	pool := &failoverFakePool{goodAddr: echoLn.Addr().String()}
+	srv, _ := startServer(t, pool)
+	conn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic dXNlcjpw\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after failover", resp.StatusCode)
+	}
+	pool.mu.Lock()
+	fc := pool.failover
+	pool.mu.Unlock()
+	if fc != 1 {
+		t.Fatalf("failover count = %d, want 1", fc)
+	}
+}

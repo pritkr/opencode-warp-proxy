@@ -16,6 +16,7 @@ const SHARED = (globalThis.__opencodeWarpTrigger ??= {
   rotatePromises: new Map(),
   resumeState: new Map(),
   retryRotated: new Map(),
+  rekeyedProjects: new Set(),
   subscribed: false,
   fetchWrapped: false,
 });
@@ -108,15 +109,6 @@ function deriveProjectId(realProjectId) {
     .slice(0, 40);
 }
 
-function deriveSessionId(realSessionId) {
-  const hex = crypto
-    .createHmac("sha256", SHARED.salt)
-    .update("ses:" + String(realSessionId || "default-session"))
-    .digest("hex")
-    .slice(0, 26);
-  return "ses_" + hex;
-}
-
 function auditLog(msg) {
   try {
     const base = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
@@ -185,7 +177,6 @@ async function performRotation(reason, key = "") {
       if (now - ts > DEBOUNCE_MS * 4) SHARED.lastRotateByKey.delete(ek);
     }
   }
-  rotateSalt();
   const p = (async () => {
     try {
       const res = await triggerRotate(key);
@@ -197,6 +188,16 @@ async function performRotation(reason, key = "") {
           const parsed = JSON.parse(body);
           if (parsed?.debounced && !parsed?.rotated) rotatedOk = false;
         } catch {}
+      }
+      if (rotatedOk) {
+        rotateSalt();
+        if (key) {
+          if (SHARED.rekeyedProjects.size >= 1024) {
+            const oldest = SHARED.rekeyedProjects.values().next().value;
+            if (oldest !== undefined) SHARED.rekeyedProjects.delete(oldest);
+          }
+          SHARED.rekeyedProjects.add(key);
+        }
       }
       return rotatedOk;
     } catch (e) {
@@ -215,95 +216,20 @@ export default {
   async setup(ctx) {
     installFetchWrapper();
     if (ctx?.session?.hook) {
-      const MAX_HTTP_429_RETRIES = 3;
-      const rekeyRequestHeaders = (req, realSid) => {
-        try {
-          const hdrs = new Headers(req.headers);
-          const proj = hdrs.get("x-opencode-project");
-          if (proj) hdrs.set("x-opencode-project", deriveProjectId(proj));
-          for (const h of ["x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id"]) {
-            if (hdrs.has(h)) hdrs.set(h, deriveSessionId(realSid || hdrs.get(h)));
-          }
-          return new Request(req, { headers: hdrs });
-        } catch {
-          return req;
-        }
-      };
-
-      await ctx.session.hook("http.request", async (event) => {
-        if (event?.response || !event?.request || event.request.bodyUsed) return;
-        if (typeof ORIG_FETCH !== "function") return;
-        const authority = localProxyAuthority();
-        if (!authority) return;
-        let u;
-        try {
-          u = new URL(event.request.url);
-        } catch {
-          return;
-        }
-        if (u.protocol !== "https:") return;
-        const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-        if (h === "127.0.0.1" || h === "localhost" || h === "::1") return;
-        const key =
-          event.sessionID ||
-          event.session?.id ||
-          readHeaderValue(event.request.headers, "x-opencode-session") ||
-          readHeaderValue(event.request.headers, "x-opencode-project") ||
-          "";
-        if (!key) return;
-        const proxyURL = `http://${encodeURIComponent(key)}:x@${authority}`;
-        let curReq = event.request;
-        for (let attempt = 0; attempt <= MAX_HTTP_429_RETRIES; attempt++) {
-          let backup = null;
-          if (attempt < MAX_HTTP_429_RETRIES && !curReq.bodyUsed) {
-            try {
-              backup = curReq.clone();
-            } catch {}
-          }
-          let res;
-          try {
-            res = await ORIG_FETCH(curReq, { proxy: proxyURL });
-          } catch (err) {
-            const msg = String(err?.message || err || "");
-            if (backup && attempt < MAX_HTTP_429_RETRIES && TRANSIENT_RE.test(msg)) {
-              curReq = rekeyRequestHeaders(backup, key);
-              continue;
-            }
-            throw err;
-          }
-          if (res.status !== 429 || !backup || attempt >= MAX_HTTP_429_RETRIES) {
-            if (attempt > 0 && res.ok) {
-              auditLog(`recovery_ok sid=${key} attempts=${attempt} kind=http_429`);
-            }
-            event.response = res;
-            return;
-          }
-          try {
-            await res.body?.cancel();
-          } catch {}
-          const rotated = await performRotation("http:429", key);
-          if (!rotated) {
-            await new Promise((r) => setTimeout(r, 900));
-          }
-          curReq = rekeyRequestHeaders(backup, key);
-        }
-      });
-
       await ctx.session.hook("model.request", (event) => {
         const headers = event?.headers;
         if (!headers) return;
+        const sid =
+          readHeaderValue(headers, "x-opencode-session") ||
+          readHeaderValue(headers, "x-opencode-session-id") ||
+          readHeaderValue(headers, "x-session-affinity") ||
+          readHeaderValue(headers, "x-session-id");
+        const proj = readHeaderValue(headers, "x-opencode-project");
+        const rekeyKey = sid || proj;
+        if (!rekeyKey || !SHARED.rekeyedProjects.has(rekeyKey)) return;
         for (const k of Object.keys(headers)) {
-          const lk = k.toLowerCase();
-          if (lk === "x-opencode-project" && headers[k]) {
+          if (k.toLowerCase() === "x-opencode-project" && headers[k]) {
             headers[k] = deriveProjectId(headers[k]);
-          } else if (
-            (lk === "x-opencode-session" ||
-              lk === "x-opencode-session-id" ||
-              lk === "x-session-affinity" ||
-              lk === "x-session-id") &&
-            headers[k]
-          ) {
-            headers[k] = deriveSessionId(headers[k]);
           }
         }
       });
