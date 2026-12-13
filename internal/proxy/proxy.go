@@ -51,6 +51,8 @@ type Server struct {
 	pool        Pool
 	addr        string
 	dialTimeout time.Duration
+	baseCtx     context.Context
+	baseCancel  context.CancelFunc
 
 	mu     sync.Mutex
 	ln     net.Listener
@@ -65,11 +67,14 @@ func New(pool Pool, addr string) *Server {
 	if addr == "" {
 		addr = DefaultAddr
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
-		pool:  pool,
-		addr:  addr,
-		conns: map[net.Conn]struct{}{},
-		ups:   map[net.Conn]struct{}{},
+		pool:       pool,
+		addr:       addr,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		conns:      map[net.Conn]struct{}{},
+		ups:        map[net.Conn]struct{}{},
 	}
 }
 
@@ -102,6 +107,7 @@ func (s *Server) Serve(ln net.Listener) error {
 		_ = ln.Close()
 		return nil
 	}
+	var tempDelay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -113,10 +119,20 @@ func (s *Server) Serve(ln net.Listener) error {
 			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Temporary() {
+				if tempDelay == 0 {
+					tempDelay = 5 * time.Millisecond
+				} else {
+					tempDelay *= 2
+				}
+				if tempDelay > time.Second {
+					tempDelay = time.Second
+				}
+				time.Sleep(tempDelay)
 				continue
 			}
 			return err
 		}
+		tempDelay = 0
 		// Register before the goroutine starts so Shutdown can never miss
 		// the conn or observe wg.Add after Wait has begun.
 		s.mu.Lock()
@@ -142,6 +158,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.closed = true
 	ln := s.ln
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
 	s.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
@@ -177,10 +196,12 @@ func (s *Server) handleConn(conn net.Conn) {
 	}()
 
 	br := bufio.NewReaderSize(conn, 4096)
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	clientSide := &bufferedConn{Conn: conn, r: br}
 	if req.Method == http.MethodConnect {
 		s.handleConnect(clientSide, req)
@@ -200,7 +221,9 @@ func (s *Server) handleConnect(client net.Conn, req *http.Request) {
 	}
 	target = withDefaultPort(target, "443")
 	key := proxyAuthUser(req.Header.Get("Proxy-Authorization"))
-	up, release, err := s.dialTargetFor(req.Context(), target, key)
+	dialCtx, cancelDial := s.requestContext(req.Context())
+	defer cancelDial()
+	up, release, err := s.dialTargetFor(dialCtx, target, key)
 	if err != nil {
 		writeStatus(client, http.StatusBadGateway, "proxy dial failed")
 		return
@@ -237,7 +260,9 @@ func (s *Server) handlePlain(client net.Conn, req *http.Request) {
 	}
 	target := withDefaultPort(host, "80")
 	key := proxyAuthUser(req.Header.Get("Proxy-Authorization"))
-	up, release, err := s.dialTargetFor(req.Context(), target, key)
+	dialCtx, cancelDial := s.requestContext(req.Context())
+	defer cancelDial()
+	up, release, err := s.dialTargetFor(dialCtx, target, key)
 	if err != nil {
 		writeStatus(client, http.StatusBadGateway, "proxy dial failed")
 		return
@@ -270,6 +295,21 @@ func (s *Server) dialTarget(ctx context.Context, target string) (net.Conn, func(
 	return s.dialTargetFor(ctx, target, "")
 }
 
+func (s *Server) requestContext(reqCtx context.Context) (context.Context, context.CancelFunc) {
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	if s.baseCtx == nil {
+		return context.WithCancel(reqCtx)
+	}
+	ctx, cancel := context.WithCancel(reqCtx)
+	stop := context.AfterFunc(s.baseCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Conn, func(), error) {
 	timeout := s.dialTimeout
 	if timeout <= 0 {
@@ -283,18 +323,20 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 	if s.pool == nil {
 		return nil, nil, fmt.Errorf("no warp pool configured")
 	}
-	acquire := func() (DialFunc, func(), error) {
+	acquire := func(acqCtx context.Context) (DialFunc, func(), error) {
 		if kp, ok := s.pool.(KeyedPool); ok {
-			return kp.AcquireFor(ctx, key)
+			return kp.AcquireFor(acqCtx, key)
 		}
-		return s.pool.Acquire(ctx)
+		return s.pool.Acquire(acqCtx)
 	}
 	for attempt := range 2 {
-		dial, release, err := acquire()
+		acqCtx, acqCancel := context.WithTimeout(ctx, timeout)
+		dial, release, err := acquire(acqCtx)
+		acqCancel()
 		if err != nil {
 			return nil, nil, err
 		}
-		dialCtx, dialCancel := context.WithCancel(ctx)
+		dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
 		type dialRes struct {
 			conn net.Conn
 			err  error
@@ -312,18 +354,20 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 			conn, err = res.conn, res.err
 		case <-timer.C:
 			dialCancel()
-			res := <-ch
-			if res.conn != nil {
-				_ = res.conn.Close()
-			}
+			go func() {
+				if res := <-ch; res.conn != nil {
+					_ = res.conn.Close()
+				}
+			}()
 			err = fmt.Errorf("proxy dial timeout after %s", timeout)
 		case <-ctx.Done():
 			timer.Stop()
 			dialCancel()
-			res := <-ch
-			if res.conn != nil {
-				_ = res.conn.Close()
-			}
+			go func() {
+				if res := <-ch; res.conn != nil {
+					_ = res.conn.Close()
+				}
+			}()
 			err = ctx.Err()
 		}
 		if err == nil {

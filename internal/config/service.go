@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pritkr/opencode-warp-proxy/internal/runner"
 )
 
 const (
@@ -67,7 +69,16 @@ func SetServiceProxy(path string, proxyAddr string) error {
 	if err != nil {
 		return err
 	}
-	rawNoProxy, err := marshalJSONRaw(defaultNoProxy)
+	var existingNoProxy []string
+	for _, k := range []string{"NO_PROXY", "no_proxy"} {
+		if raw, ok := env[k]; ok {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && s != "" {
+				existingNoProxy = append(existingNoProxy, s)
+			}
+		}
+	}
+	rawNoProxy, err := marshalJSONRaw(runner.MergeNoProxy(defaultNoProxy, existingNoProxy...))
 	if err != nil {
 		return err
 	}

@@ -73,11 +73,12 @@ func listenControl(addr string) (net.Listener, string, func(), error) {
 
 	cleanup := func() {
 		raw, err := os.ReadFile(addr)
-		if err == nil {
-			var cur controlInfo
-			if json.Unmarshal(raw, &cur) == nil && cur.Token != token {
-				return
-			}
+		if err != nil {
+			return
+		}
+		var cur controlInfo
+		if json.Unmarshal(raw, &cur) != nil || cur.Token != token {
+			return
 		}
 		_ = os.Remove(addr)
 	}
@@ -85,23 +86,5 @@ func listenControl(addr string) (net.Listener, string, func(), error) {
 }
 
 func newControlClient(addr string) (*http.Client, string, string, error) {
-	raw, err := os.ReadFile(addr)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("read control file: %w", err)
-	}
-	var info controlInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return nil, "", "", fmt.Errorf("parse control file: %w", err)
-	}
-	if info.Addr == "" {
-		return nil, "", "", fmt.Errorf("control file missing addr: %s", addr)
-	}
-	host, _, err := net.SplitHostPort(info.Addr)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("invalid control addr %q: %w", info.Addr, err)
-	}
-	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-		return nil, "", "", fmt.Errorf("refusing non-loopback control addr %q", info.Addr)
-	}
-	return &http.Client{Timeout: clientTimeout}, "http://" + info.Addr, info.Token, nil
+	return newControlFileClient(addr)
 }

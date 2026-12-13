@@ -217,17 +217,35 @@ func (p *L4Proxy) dial(ctx context.Context, target string) (*l4TCPConn, error) {
 		return nil, err
 	}
 	req.Host = target
+	if dl, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(dl)
+	}
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		_ = stream.SetDeadline(time.Now())
+	})
 	if err := stream.SendRequestHeader(req); err != nil {
+		if !stopCancel() {
+			<-cancelDone
+		}
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		_ = stream.Close()
 		return nil, err
 	}
 	response, err := stream.ReadResponse()
+	if !stopCancel() {
+		<-cancelDone
+		if err == nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}
 	if err != nil {
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		_ = stream.Close()
 		return nil, err
 	}
+	_ = stream.SetDeadline(time.Time{})
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		_ = stream.Close()

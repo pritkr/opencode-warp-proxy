@@ -95,9 +95,9 @@ func TestTieredEscalationAndUpstreamQuarantine(t *testing.T) {
 	}
 
 	// First createSessionLocked hits bad(FRA), quarantines it, and retries good(SIN).
-	p.createMu.Lock()
+	_ = p.lockCreate(context.Background())
 	s1, err := p.createSessionLocked(context.Background())
-	p.createMu.Unlock()
+	p.unlockCreate()
 	if err != nil {
 		t.Fatalf("first createSessionLocked failed: %v", err)
 	}
@@ -115,9 +115,9 @@ func TestTieredEscalationAndUpstreamQuarantine(t *testing.T) {
 
 	// If good(SIN) is also quarantined, createSessionLocked falls back to Tier 0.
 	p.quarantineUpstream("socks5://good:1080")
-	p.createMu.Lock()
+	_ = p.lockCreate(context.Background())
 	s2, err := p.createSessionLocked(context.Background())
-	p.createMu.Unlock()
+	p.unlockCreate()
 	if err != nil {
 		t.Fatalf("fallback createSessionLocked failed: %v", err)
 	}

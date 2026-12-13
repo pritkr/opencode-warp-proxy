@@ -393,3 +393,32 @@ func TestConnectFailoverRetry(t *testing.T) {
 		t.Fatalf("failover count = %d, want 1", fc)
 	}
 }
+
+type hungPool struct {
+	unblock chan struct{}
+}
+
+func (h hungPool) Acquire(context.Context) (DialFunc, func(), error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-h.unblock // deliberately ignores ctx
+		return nil, fmt.Errorf("hung")
+	}, func() {}, nil
+}
+
+func TestDialTargetForReturnsPromptlyOnHungDialer(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	srv := New(hungPool{unblock: unblock}, "127.0.0.1:0")
+	srv.dialTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	_, _, err := srv.dialTargetFor(context.Background(), "example.com:443", "")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("dialTargetFor blocked %v on hung dialer", elapsed)
+	}
+}

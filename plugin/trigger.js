@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|not available in your country|429/i;
+const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|not available in your country|Too Many Requests|QuotaExceeded|\b(?:status(?:Code)?["']?\s*[:=]\s*|HTTP[/\s\d.]*)429\b/i;
 const TRANSIENT_RE = /ECONNRESET|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
 const DEBOUNCE_MS = 250;
 const RESUME_COOLDOWN_MS = 500;
@@ -20,6 +20,8 @@ const SHARED = (globalThis.__opencodeWarpTrigger ??= {
   rekeyedProjects: new Set(),
   subscribed: false,
   fetchWrapped: false,
+  gen: 0,
+  hookedSessions: new WeakSet(),
 });
 
 function readHeaderValue(headers, name) {
@@ -137,12 +139,30 @@ function deriveProjectId(realProjectId, key = "") {
     .slice(0, 40);
 }
 
+const AUDIT_LOG_FILE = path.join(
+  process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"),
+  "opencode",
+  "log",
+  "opencode-warp-trigger.log"
+);
+const AUDIT_MAX_BYTES = 2 * 1024 * 1024;
+let auditDirReady = false;
+let auditWrites = 0;
+
 function auditLog(msg) {
   try {
-    const base = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
-    const file = path.join(base, "opencode", "log", "opencode-warp-trigger.log");
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `${new Date().toISOString()} ${msg}\n`);
+    if (!auditDirReady) {
+      fs.mkdirSync(path.dirname(AUDIT_LOG_FILE), { recursive: true });
+      auditDirReady = true;
+    }
+    if (++auditWrites % 100 === 0) {
+      try {
+        if (fs.statSync(AUDIT_LOG_FILE).size > AUDIT_MAX_BYTES) {
+          fs.renameSync(AUDIT_LOG_FILE, `${AUDIT_LOG_FILE}.1`);
+        }
+      } catch {}
+    }
+    fs.appendFileSync(AUDIT_LOG_FILE, `${new Date().toISOString()} ${msg}\n`);
   } catch {}
 }
 
@@ -154,7 +174,15 @@ function claimResumeSlot(sessionID, now) {
     const mfd = fs.openSync(mtxPath, "wx", 0o600);
     fs.closeSync(mfd);
   } catch {
-    return false;
+    try {
+      const st = fs.statSync(mtxPath);
+      if (Date.now() - st.mtimeMs <= 5000) return false;
+      fs.unlinkSync(mtxPath);
+      const mfd = fs.openSync(mtxPath, "wx", 0o600);
+      fs.closeSync(mfd);
+    } catch {
+      return false;
+    }
   }
   try {
     let ts = 0;
@@ -185,11 +213,12 @@ async function triggerRotate(key) {
   const target = process.env.OPENCODE_WARP_CONTROL || defaultControlPath();
   const body = JSON.stringify({ key: key || "" });
   const headers = { "Content-Type": "application/json" };
-  if (/^https?:\/\//i.test(target)) return fetch(new URL("/rotate", target), { method: "POST", headers, body });
-  if (fs.statSync(target).isSocket()) return fetch("http://localhost/rotate", { method: "POST", headers, body, unix: target });
+  const signal = AbortSignal.timeout(45_000);
+  if (/^https?:\/\//i.test(target)) return ORIG_FETCH(new URL("/rotate", target), { method: "POST", headers, body, signal });
+  if (fs.statSync(target).isSocket()) return ORIG_FETCH("http://localhost/rotate", { method: "POST", headers, body, unix: target, signal });
   const { addr, token } = JSON.parse(fs.readFileSync(target, "utf8"));
   if (token) headers.Authorization = `Bearer ${token}`;
-  return fetch(`http://${addr}/rotate`, { method: "POST", headers, body });
+  return ORIG_FETCH(`http://${addr}/rotate`, { method: "POST", headers, body, signal });
 }
 
 async function performRotation(reason, key = "") {
@@ -331,48 +360,57 @@ export default {
   id: "opencode.warp.trigger",
   async setup(ctx) {
     installFetchWrapper();
-    if (ctx?.session?.hook) {
-      await ctx.session.hook("model.request", (event) => {
-        const headers = event?.headers;
-        if (!headers) {
-          auditLog(`model_req no_headers keys=${Object.keys(event || {}).join(",")}`);
-          return;
-        }
-        const sid =
-          readHeaderValue(headers, "x-opencode-session") ||
-          readHeaderValue(headers, "x-opencode-session-id") ||
-          readHeaderValue(headers, "x-session-affinity") ||
-          readHeaderValue(headers, "x-session-id");
-        const proj = readHeaderValue(headers, "x-opencode-project");
-        const rekeyKey = sid || proj;
-        if (!rekeyKey || !SHARED.rekeyedProjects.has(rekeyKey) || !proj) return;
-        setHeaderValue(headers, "x-opencode-project", deriveProjectId(proj, rekeyKey));
-      });
-
-      await ctx.session.hook("retry", async (event) => {
-        if (!QUOTA_RE.test(JSON.stringify(event?.error || event))) return;
-        const sid = event?.sessionID || event?.session?.id || "";
-        if (sid) {
-          if (SHARED.retryRotated.size >= 1024) {
-            const oldest = SHARED.retryRotated.keys().next().value;
-            if (oldest !== undefined) SHARED.retryRotated.delete(oldest);
+    const hookedSessions = (SHARED.hookedSessions ??= new WeakSet());
+    if (ctx?.session?.hook && !hookedSessions.has(ctx.session)) {
+      hookedSessions.add(ctx.session);
+      try {
+        await ctx.session.hook("model.request", (event) => {
+          const headers = event?.headers;
+          if (!headers) {
+            auditLog(`model_req no_headers keys=${Object.keys(event || {}).join(",")}`);
+            return;
           }
-          SHARED.retryRotated.set(sid, Date.now());
-        }
-        await performRotation("hook:retry", sid);
-      });
+          const sid =
+            readHeaderValue(headers, "x-opencode-session") ||
+            readHeaderValue(headers, "x-opencode-session-id") ||
+            readHeaderValue(headers, "x-session-affinity") ||
+            readHeaderValue(headers, "x-session-id");
+          const proj = readHeaderValue(headers, "x-opencode-project");
+          const rekeyKey = sid || proj;
+          if (!rekeyKey || !SHARED.rekeyedProjects.has(rekeyKey) || !proj) return;
+          setHeaderValue(headers, "x-opencode-project", deriveProjectId(proj, rekeyKey));
+        });
+
+        await ctx.session.hook("retry", async (event) => {
+          if (!QUOTA_RE.test(JSON.stringify(event?.error || event))) return;
+          const sid = event?.sessionID || event?.session?.id || "";
+          const ok = await performRotation("hook:retry", sid);
+          if (ok && sid) {
+            if (SHARED.retryRotated.size >= 1024) {
+              const oldest = SHARED.retryRotated.keys().next().value;
+              if (oldest !== undefined) SHARED.retryRotated.delete(oldest);
+            }
+            SHARED.retryRotated.set(sid, Date.now());
+          }
+        });
+      } catch (err) {
+        hookedSessions.delete(ctx.session);
+        throw err;
+      }
     }
 
-    if (!ctx?.event?.subscribe || SHARED.subscribed) return;
-    SHARED.subscribed = true;
+    if (!ctx?.event?.subscribe) return;
+    const gen = (SHARED.gen = (SHARED.gen || 0) + 1);
 
     (async () => {
-      for (;;) {
+      while (SHARED.gen === gen) {
         try {
           for await (const ev of ctx.event.subscribe()) {
+            if (SHARED.gen !== gen) break;
             void handleEvent(ev, ctx).catch(() => {});
           }
         } catch {}
+        if (SHARED.gen !== gen) break;
         await new Promise((r) => setTimeout(r, RECONNECT_MS));
       }
     })();

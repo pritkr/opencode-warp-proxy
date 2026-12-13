@@ -109,9 +109,9 @@ func newTestPool(ff *fakeFactory, ips ...string) *Pool {
 
 func poolWithCurrent(t *testing.T, p *Pool) *sessionState {
 	t.Helper()
-	p.createMu.Lock()
+	_ = p.lockCreate(context.Background())
 	sess, err := p.createSessionLocked(context.Background())
-	p.createMu.Unlock()
+	p.unlockCreate()
 	if err != nil {
 		t.Fatalf("create initial session: %v", err)
 	}
@@ -627,14 +627,14 @@ func TestAcquireForStickyAndRotateKeyIsolated(t *testing.T) {
 	defer func() { _ = p.Close() }()
 
 	// Seed 2 active slots.
-	p.createMu.Lock()
+	_ = p.lockCreate(context.Background())
 	s1, err := p.createSessionLocked(context.Background())
 	if err != nil {
-		p.createMu.Unlock()
+		p.unlockCreate()
 		t.Fatalf("create s1: %v", err)
 	}
 	s2, err := p.createSessionLocked(context.Background())
-	p.createMu.Unlock()
+	p.unlockCreate()
 	if err != nil {
 		t.Fatalf("create s2: %v", err)
 	}
@@ -713,14 +713,14 @@ func TestRotateKeyStandbyAndConcurrentDebounce(t *testing.T) {
 	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
 	defer func() { _ = p.Close() }()
 
-	p.createMu.Lock()
+	_ = p.lockCreate(context.Background())
 	s1, err := p.createSessionLocked(context.Background())
 	if err != nil {
-		p.createMu.Unlock()
+		p.unlockCreate()
 		t.Fatalf("create s1: %v", err)
 	}
 	sb, err := p.createSessionLocked(context.Background())
-	p.createMu.Unlock()
+	p.unlockCreate()
 	if err != nil {
 		t.Fatalf("create sb: %v", err)
 	}
@@ -758,5 +758,74 @@ func TestRotateKeyStandbyAndConcurrentDebounce(t *testing.T) {
 	info2, deb2, err := p.RotateKey(context.Background(), "ses-2")
 	if err != nil || !deb2 || info2.ID != sb.info.ID {
 		t.Fatalf("RotateKey(ses-2) = (%+v, %v, %v), want debounced=true ID=%d", info2, deb2, err, sb.info.ID)
+	}
+}
+
+func TestRotateContinuesAfterCreateErrorAndClearsClosedCand(t *testing.T) {
+	var calls atomic.Int32
+	var s1, s2 *fakeDialer
+	p := newPoolWithFactory(
+		[]endpoint{{label: "ep1"}, {label: "ep2"}},
+		func(ctx context.Context, ep endpoint) (sessionDialer, error) {
+			n := calls.Add(1)
+			switch n {
+			case 1:
+				s1 = &fakeDialer{ep: ep.label}
+				return s1, nil
+			case 2:
+				return nil, errors.New("transient create error")
+			case 3:
+				s2 = &fakeDialer{ep: ep.label}
+				return s2, nil
+			default:
+				return nil, errors.New("late create error")
+			}
+		},
+		func(ctx context.Context, d sessionDialer) (string, string, string) {
+			fd := d.(*fakeDialer)
+			if fd == s1 || fd == s2 {
+				return "203.0.113.1", "2001:db8:1::1", "DEL"
+			}
+			return "203.0.113.2", "2001:db8:2::1", "DEL"
+		},
+	)
+	defer func() { _ = p.Close() }()
+	poolWithCurrent(t, p)
+
+	// Rotate once: attempt 0 errors, attempt 1 succeeds with identical egress
+	// (closed + cand=nil), attempt 2 errors -> must return error, NOT install closed s2.
+	if _, err := p.Rotate(context.Background()); err == nil {
+		t.Fatal("expected Rotate to fail when all usable candidates were closed or errored")
+	}
+	if s2 == nil || !s2.closed.Load() {
+		t.Fatal("expected closed candidate s2")
+	}
+	st := p.Status()
+	if len(st) != 1 || st[0].ID != 1 {
+		t.Fatalf("Status = %+v, want original active session ID 1", st)
+	}
+}
+
+func TestActiveV6CooldownsSweepsExpired(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	now := time.Now()
+	p.mu.Lock()
+	if p.cooldowns == nil {
+		p.cooldowns = make(map[string]time.Time)
+	}
+	p.cooldowns["v6:2001:0db8:0000:0001"] = now.Add(-time.Second)
+	p.cooldowns["v6:2001:0db8:0000:0002"] = now.Add(time.Minute)
+	got := p.activeV6CooldownsLocked(now)
+	_, expiredStillPresent := p.cooldowns["v6:2001:0db8:0000:0001"]
+	p.mu.Unlock()
+
+	if got != 1 {
+		t.Fatalf("activeV6CooldownsLocked = %d, want 1", got)
+	}
+	if expiredStillPresent {
+		t.Fatal("expected expired v6 cooldown to be deleted during scan")
 	}
 }

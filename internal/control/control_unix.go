@@ -4,7 +4,6 @@ package control
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -51,11 +50,20 @@ func listenControl(addr string) (net.Listener, string, func(), error) {
 		return nil, "", nil, fmt.Errorf("create control dir: %w", err)
 	}
 
-	if _, err := os.Stat(addr); err == nil {
+	if fi, err := os.Lstat(addr); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, "", nil, fmt.Errorf("control path exists and is not a socket: %s", addr)
+		}
+		id, idErr := socketFileIdentity(addr)
 		conn, dialErr := net.DialTimeout("unix", addr, 200*time.Millisecond)
 		if dialErr == nil {
 			_ = conn.Close()
 			return nil, "", nil, fmt.Errorf("control socket already in use: %s", addr)
+		}
+		if idErr == nil {
+			if curID, statErr := socketFileIdentity(addr); statErr == nil && curID != id {
+				return nil, "", nil, fmt.Errorf("control socket already in use: %s", addr)
+			}
 		}
 		if rmErr := os.Remove(addr); rmErr != nil && !os.IsNotExist(rmErr) {
 			return nil, "", nil, fmt.Errorf("remove stale socket: %w", rmErr)
@@ -86,15 +94,7 @@ func listenControl(addr string) (net.Listener, string, func(), error) {
 
 func newControlClient(addr string) (*http.Client, string, string, error) {
 	if fi, err := os.Stat(addr); err == nil && fi.Mode().IsRegular() {
-		raw, err := os.ReadFile(addr)
-		if err != nil {
-			return nil, "", "", fmt.Errorf("read control file: %w", err)
-		}
-		var info controlInfo
-		if err := json.Unmarshal(raw, &info); err != nil {
-			return nil, "", "", fmt.Errorf("parse control file: %w", err)
-		}
-		return &http.Client{Timeout: clientTimeout}, "http://" + info.Addr, info.Token, nil
+		return newControlFileClient(addr)
 	}
 
 	tr := &http.Transport{

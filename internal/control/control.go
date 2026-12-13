@@ -28,6 +28,31 @@ const (
 	shutdownDelay = 10 * time.Millisecond
 )
 
+func newControlFileClient(addr string) (*http.Client, string, string, error) {
+	raw, err := os.ReadFile(addr)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("read control file: %w", err)
+	}
+	var info controlInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return nil, "", "", fmt.Errorf("parse control file: %w", err)
+	}
+	if info.Addr == "" {
+		return nil, "", "", fmt.Errorf("control file missing addr: %s", addr)
+	}
+	host, _, err := net.SplitHostPort(info.Addr)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("invalid control addr %q: %w", info.Addr, err)
+	}
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		return nil, "", "", fmt.Errorf("refusing non-loopback control addr %q", info.Addr)
+	}
+	return &http.Client{
+		Timeout:   clientTimeout,
+		Transport: &http.Transport{Proxy: nil},
+	}, "http://" + info.Addr, info.Token, nil
+}
+
 // SessionSummary mirrors per-session egress details returned by /status.
 type SessionSummary struct {
 	ID          uint64 `json:"id"`

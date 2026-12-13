@@ -48,8 +48,8 @@ func TestBuildEnvInjectsProxyAndStripsForbiddenVars(t *testing.T) {
 	if envMap["HTTPS_PROXY"] != "http://127.0.0.1:8118" || envMap["https_proxy"] != "http://127.0.0.1:8118" {
 		t.Fatalf("HTTPS_PROXY/https_proxy = %q / %q, want http://127.0.0.1:8118", envMap["HTTPS_PROXY"], envMap["https_proxy"])
 	}
-	if envMap["NO_PROXY"] != "localhost,127.0.0.1,::1" || envMap["no_proxy"] != "localhost,127.0.0.1,::1" {
-		t.Fatalf("NO_PROXY/no_proxy = %q / %q, want localhost,127.0.0.1,::1", envMap["NO_PROXY"], envMap["no_proxy"])
+	if envMap["NO_PROXY"] != "localhost,127.0.0.1,::1,example.com" || envMap["no_proxy"] != "localhost,127.0.0.1,::1,example.com" {
+		t.Fatalf("NO_PROXY/no_proxy = %q / %q, want localhost,127.0.0.1,::1,example.com", envMap["NO_PROXY"], envMap["no_proxy"])
 	}
 	if envMap["KEEP_ME"] != "hello" {
 		t.Fatalf("KEEP_ME = %q, want hello", envMap["KEEP_ME"])
@@ -156,5 +156,17 @@ func TestRunnerHelperProcess(t *testing.T) {
 			os.Exit(n)
 		}
 		os.Exit(0)
+	}
+}
+
+func TestMergeNoProxy(t *testing.T) {
+	if got := MergeNoProxy(NoProxyList, "Example.com, LOCALHOST, 10.0.0.0/8"); got != "localhost,127.0.0.1,::1,Example.com,10.0.0.0/8" {
+		t.Fatalf("MergeNoProxy = %q", got)
+	}
+	if got := MergeNoProxy(NoProxyList, "*"); got != "*" {
+		t.Fatalf("MergeNoProxy(*) = %q, want *", got)
+	}
+	if got := MergeNoProxy(NoProxyList, "foo.com,*", "bar.com"); got != "*" {
+		t.Fatalf("MergeNoProxy(comma *) = %q, want *", got)
 	}
 }

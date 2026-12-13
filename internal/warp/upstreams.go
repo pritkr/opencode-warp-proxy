@@ -29,7 +29,6 @@ const (
 // FilterOptions configures multi-stage proxy curation.
 type FilterOptions struct {
 	AllowSameColo bool
-	SkipStability bool
 	LocalColo     string
 	MaxRTT        time.Duration
 	TLSConfig     *tls.Config
@@ -217,11 +216,10 @@ func parseUpstreamTCPDialer(rawURL string) (tcpDialFunc, string, error) {
 	}
 }
 
-// FilterUpstreams runs a 4-stage curation pipeline concurrently:
+// FilterUpstreams runs a 3-stage curation pipeline concurrently:
 //  1. Fast Cloudflare trace probe (colo, egress IP, RTT <= MaxRTT, non-DEL unless AllowSameColo).
 //  2. MASQUE endpoint TCP+TLS reachability (162.159.198.1:443).
-//  3. Anti-flake stability check (second trace after short pause).
-//  4. Sort by RTT and deduplicate by (colo, /24).
+//  3. Sort by RTT and deduplicate by (colo, /24 or /64).
 func FilterUpstreams(ctx context.Context, rawURLs []string, opts FilterOptions) []FilteredUpstream {
 	if len(rawURLs) == 0 {
 		return nil
@@ -376,7 +374,13 @@ func probeTraceTCP(ctx context.Context, dialTCP tcpDialFunc) (v4, v6, colo strin
 		return "", "", ""
 	}
 	defer func() { _ = tlsConn.Close() }()
-	_ = tlsConn.SetDeadline(time.Now().Add(4 * time.Second))
+	dl := time.Now().Add(4 * time.Second)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = tlsConn.SetDeadline(dl)
+	stopCancel := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
+	defer stopCancel()
 	if _, err := io.WriteString(tlsConn, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: opencode-warp\r\nConnection: close\r\n\r\n"); err != nil {
 		return "", "", ""
 	}
@@ -442,7 +446,7 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 		},
 	})
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, 12*time.Second)
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer waitCancel()
 	select {
 	case <-readyCh:

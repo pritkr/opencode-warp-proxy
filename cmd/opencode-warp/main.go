@@ -174,36 +174,9 @@ func cmdStart(args []string) int {
 		serviceCleared = true
 	}
 
-	ctrl, err := control.NewServer(config.ControlAddr(), control.Config{
-		OnStatus: func() control.Status {
-			return buildStatus(listenAddr, pool.Status())
-		},
-		OnRotateKey: func(rctx context.Context, key string) (control.RotateResponse, error) {
-			info, debounced, err := pool.RotateKey(rctx, key)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%s [rotate key=%s] error: %v\n", time.Now().Format(time.RFC3339), key, err)
-				return control.RotateResponse{}, err
-			}
-			line := formatSessionLine(info)
-			if debounced {
-				return control.RotateResponse{
-					Rotated:   false,
-					Debounced: true,
-					SessionID: strconv.FormatUint(info.ID, 10),
-					Message:   line,
-				}, nil
-			}
-			fmt.Printf("%s [rotate key=%s] -> %s\n", time.Now().Format(time.RFC3339), key, line)
-			return control.RotateResponse{
-				Rotated:   true,
-				SessionID: strconv.FormatUint(info.ID, 10),
-				Message:   line,
-			}, nil
-		},
-		OnStop: func() {
-			clearServiceIfNeeded()
-			cancel()
-		},
+	ctrl, err := newPoolControlServer(config.ControlAddr(), listenAddr, pool, os.Stdout, func() {
+		clearServiceIfNeeded()
+		cancel()
 	})
 	if err != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -217,10 +190,16 @@ func cmdStart(args []string) int {
 	if *withService {
 		sp, err := config.ServiceJSONPath()
 		if err != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer shutCancel()
+			_ = px.Shutdown(shutCtx)
 			fmt.Fprintf(os.Stderr, "service.json path: %v\n", err)
 			return 1
 		}
 		if err := config.SetServiceProxy(sp, listenAddr); err != nil {
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer shutCancel()
+			_ = px.Shutdown(shutCtx)
 			fmt.Fprintf(os.Stderr, "set service.json: %v\n", err)
 			return 1
 		}
@@ -232,25 +211,16 @@ func cmdStart(args []string) int {
 
 	sessions := pool.Status()
 	fmt.Printf("opencode-warp listening on %s (control: %s)\n", listenAddr, ctrl.Addr())
+	foundActive := false
 	for _, s := range sessions {
 		if s.Active {
 			fmt.Printf("active session: %s\n", formatSessionLine(s))
+			foundActive = true
 			break
 		}
 	}
-	if len(sessions) > 0 && !sessions[0].Active {
-		// No session flagged active (startup race): fall back to the oldest.
-		// (Kept simple: only reached if the loop above found none.)
-		found := false
-		for _, s := range sessions {
-			if s.Active {
-				found = true
-				break
-			}
-		}
-		if !found {
-			fmt.Printf("active session: %s\n", formatSessionLine(sessions[0]))
-		}
+	if !foundActive && len(sessions) > 0 {
+		fmt.Printf("active session: %s\n", formatSessionLine(sessions[0]))
 	}
 
 	select {
@@ -289,8 +259,22 @@ func cmdStop(args []string) int {
 		}
 	}
 
-	if err := control.Stop(config.ControlAddr()); err != nil {
+	ctrlAddr := config.ControlAddr()
+	if err := control.Stop(ctrlAddr); err != nil {
 		fmt.Fprintf(os.Stderr, "stop daemon: %v\n", err)
+		return 1
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	stopped := false
+	for time.Now().Before(deadline) {
+		if _, err := control.GetStatus(ctrlAddr); err != nil {
+			stopped = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !stopped {
+		fmt.Fprintf(os.Stderr, "stop daemon: still responding after 6s\n")
 		return 1
 	}
 	fmt.Println("stopped")
@@ -410,11 +394,64 @@ func cmdRun(args []string) int {
 		_ = px.Shutdown(shutCtx)
 	}()
 
-	code, err := runner.RunOpenCode(ctx, listenAddr, childArgs)
+	var extraEnv []string
+	ctrlExt := ".sock"
+	if runtime.GOOS == "windows" {
+		ctrlExt = ".json"
+	}
+	if runDir, derr := os.MkdirTemp("", "ocw-*"); derr != nil {
+		fmt.Fprintf(os.Stderr, "opencode-warp: temp control dir: %v\n", derr)
+		extraEnv = append(extraEnv, "OPENCODE_WARP_CONTROL="+filepath.Join(os.TempDir(), fmt.Sprintf("ocw-disabled-%d%s", os.Getpid(), ctrlExt)))
+	} else {
+		defer func() { _ = os.RemoveAll(runDir) }()
+		runCtrlAddr := filepath.Join(runDir, "c"+ctrlExt)
+		if ctrl, cerr := newPoolControlServer(runCtrlAddr, listenAddr, pool, nil, func() { cancel() }); cerr != nil {
+			fmt.Fprintf(os.Stderr, "opencode-warp: control server: %v\n", cerr)
+			extraEnv = append(extraEnv, "OPENCODE_WARP_CONTROL="+filepath.Join(runDir, "disabled"+ctrlExt))
+		} else {
+			defer func() { _ = ctrl.Close() }()
+			extraEnv = append(extraEnv, "OPENCODE_WARP_CONTROL="+ctrl.Addr())
+		}
+	}
+
+	code, err := runner.RunOpenCodeWithEnv(ctx, listenAddr, extraEnv, childArgs)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "run opencode: %v\n", err)
 	}
 	return code
+}
+
+func newPoolControlServer(ctrlAddr, listenAddr string, pool *warp.Pool, out *os.File, onStop func()) (*control.Server, error) {
+	return control.NewServer(ctrlAddr, control.Config{
+		OnStatus: func() control.Status {
+			return buildStatus(listenAddr, pool.Status())
+		},
+		OnRotateKey: func(rctx context.Context, key string) (control.RotateResponse, error) {
+			info, debounced, err := pool.RotateKey(rctx, key)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%s [rotate key=%s] error: %v\n", time.Now().Format(time.RFC3339), key, err)
+				return control.RotateResponse{}, err
+			}
+			line := formatSessionLine(info)
+			if debounced {
+				return control.RotateResponse{
+					Rotated:   false,
+					Debounced: true,
+					SessionID: strconv.FormatUint(info.ID, 10),
+					Message:   line,
+				}, nil
+			}
+			if out != nil {
+				fmt.Fprintf(out, "%s [rotate key=%s] -> %s\n", time.Now().Format(time.RFC3339), key, line)
+			}
+			return control.RotateResponse{
+				Rotated:   true,
+				SessionID: strconv.FormatUint(info.ID, 10),
+				Message:   line,
+			}, nil
+		},
+		OnStop: onStop,
+	})
 }
 
 func cmdService(args []string) int {
@@ -603,9 +640,7 @@ func cmdDoctor(args []string) int {
 			Detail: fmt.Sprintf("malformed %s: %v", sp, rerr),
 		})
 	} else {
-		hasProxy := env["HTTP_PROXY"] != "" || env["HTTPS_PROXY"] != "" ||
-			env["http_proxy"] != "" || env["https_proxy"] != "" ||
-			env["ALL_PROXY"] != "" || env["all_proxy"] != ""
+		hasProxy := serviceHasProxy(env)
 		switch {
 		case !daemonUp && hasProxy:
 			c := doctorCheck{
@@ -874,6 +909,10 @@ func checkStrandedServiceEnv() bool {
 	if err != nil {
 		return false
 	}
+	return serviceHasProxy(env)
+}
+
+func serviceHasProxy(env map[string]string) bool {
 	return env["HTTP_PROXY"] != "" || env["HTTPS_PROXY"] != "" ||
 		env["http_proxy"] != "" || env["https_proxy"] != "" ||
 		env["ALL_PROXY"] != "" || env["all_proxy"] != ""
