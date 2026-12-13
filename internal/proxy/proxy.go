@@ -9,11 +9,13 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,12 @@ type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 // Pool is the minimal surface Server needs from warp.Pool.
 type Pool interface {
 	Acquire(ctx context.Context) (DialFunc, func(), error)
+}
+
+// KeyedPool is an optional extension of Pool supporting per-session sticky
+// slot selection keyed by Proxy-Authorization username.
+type KeyedPool interface {
+	AcquireFor(ctx context.Context, key string) (DialFunc, func(), error)
 }
 
 // Server serves HTTP proxy requests.
@@ -182,7 +190,8 @@ func (s *Server) handleConnect(client net.Conn, req *http.Request) {
 		return
 	}
 	target = withDefaultPort(target, "443")
-	up, release, err := s.dialTarget(req.Context(), target)
+	key := proxyAuthUser(req.Header.Get("Proxy-Authorization"))
+	up, release, err := s.dialTargetFor(req.Context(), target, key)
 	if err != nil {
 		writeStatus(client, http.StatusBadGateway, "proxy dial failed")
 		return
@@ -218,7 +227,8 @@ func (s *Server) handlePlain(client net.Conn, req *http.Request) {
 		return
 	}
 	target := withDefaultPort(host, "80")
-	up, release, err := s.dialTarget(req.Context(), target)
+	key := proxyAuthUser(req.Header.Get("Proxy-Authorization"))
+	up, release, err := s.dialTargetFor(req.Context(), target, key)
 	if err != nil {
 		writeStatus(client, http.StatusBadGateway, "proxy dial failed")
 		return
@@ -248,6 +258,10 @@ func (s *Server) handlePlain(client net.Conn, req *http.Request) {
 }
 
 func (s *Server) dialTarget(ctx context.Context, target string) (net.Conn, func(), error) {
+	return s.dialTargetFor(ctx, target, "")
+}
+
+func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Conn, func(), error) {
 	if bypass(target) {
 		d := net.Dialer{Timeout: 5 * time.Second}
 		conn, err := d.DialContext(ctx, "tcp", target)
@@ -256,7 +270,16 @@ func (s *Server) dialTarget(ctx context.Context, target string) (net.Conn, func(
 	if s.pool == nil {
 		return nil, nil, fmt.Errorf("no warp pool configured")
 	}
-	dial, release, err := s.pool.Acquire(ctx)
+	var (
+		dial    DialFunc
+		release func()
+		err     error
+	)
+	if kp, ok := s.pool.(KeyedPool); ok {
+		dial, release, err = kp.AcquireFor(ctx, key)
+	} else {
+		dial, release, err = s.pool.Acquire(ctx)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -266,6 +289,22 @@ func (s *Server) dialTarget(ctx context.Context, target string) (net.Conn, func(
 		return nil, nil, err
 	}
 	return conn, release, nil
+}
+
+func proxyAuthUser(hdr string) string {
+	const prefix = "Basic "
+	if len(hdr) <= len(prefix) || !strings.EqualFold(hdr[:len(prefix)], prefix) {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(hdr[len(prefix):]))
+	if err != nil {
+		return ""
+	}
+	user, _, _ := strings.Cut(string(raw), ":")
+	if unescaped, err := url.PathUnescape(user); err == nil {
+		return unescaped
+	}
+	return user
 }
 
 // bypass reports whether authority (host or host:port) must be dialed

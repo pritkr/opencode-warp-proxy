@@ -106,7 +106,17 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, ce
 //   - *connectip.Conn: The Connect-IP connection instance.
 //   - *http.Response: The response from the Connect-IP handshake.
 //   - error: An error if the connection setup fails.
+// DialContextFunc dials a raw TCP connection to addr.
+type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
 func ConnectTunnel(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.Config, connectUri string, endpoint net.Addr, useHTTP2 bool) (*net.UDPConn, *http3.Transport, *connectip.Conn, *http.Response, error) {
+	return ConnectTunnelWithDialer(ctx, tlsConfig, quicConfig, connectUri, endpoint, useHTTP2, nil)
+}
+
+// ConnectTunnelWithDialer is like ConnectTunnel, but when dialTCP is non-nil
+// and useHTTP2 is true, it dials the underlying TCP connection via dialTCP
+// (e.g. through a SOCKS5 or HTTP CONNECT upstream proxy).
+func ConnectTunnelWithDialer(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.Config, connectUri string, endpoint net.Addr, useHTTP2 bool, dialTCP DialContextFunc) (*net.UDPConn, *http3.Transport, *connectip.Conn, *http.Response, error) {
 	template := uritemplate.MustNew(connectUri)
 	additionalHeaders := http.Header{
 		"User-Agent": []string{""},
@@ -123,7 +133,7 @@ func ConnectTunnel(ctx context.Context, tlsConfig *tls.Config, quicConfig *quic.
 		// TODO: support PQC
 		h2Headers.Set("pq-enabled", "false")
 
-		h2Client, err := newHTTP2Client(tlsConfig, h2Endpoint, connectUri)
+		h2Client, err := newHTTP2ClientWithDialer(tlsConfig, h2Endpoint, connectUri, dialTCP)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("failed to create HTTP/2 client: %w", err)
 		}
@@ -223,6 +233,10 @@ func isRetryableHTTP3ConnectFailure(err error) bool {
 // newHTTP2Client builds an HTTP client for CONNECT-IP over HTTP/2.
 // It honors proxy environment variables and pins dialing to the selected endpoint.
 func newHTTP2Client(baseTLSConfig *tls.Config, endpoint *net.TCPAddr, connectURI string) (*http.Client, error) {
+	return newHTTP2ClientWithDialer(baseTLSConfig, endpoint, connectURI, nil)
+}
+
+func newHTTP2ClientWithDialer(baseTLSConfig *tls.Config, endpoint *net.TCPAddr, connectURI string, dialTCP DialContextFunc) (*http.Client, error) {
 	if endpoint == nil {
 		return nil, errors.New("missing HTTP/2 endpoint")
 	}
@@ -232,10 +246,28 @@ func newHTTP2Client(baseTLSConfig *tls.Config, endpoint *net.TCPAddr, connectURI
 		return nil, fmt.Errorf("failed to parse connect URI: %w", err)
 	}
 
-	proxyURL, _ := http.ProxyFromEnvironment(&http.Request{URL: parsedURI})
-
 	tlsConfig := baseTLSConfig.Clone()
 	tlsConfig.NextProtos = []string{"h2"}
+
+	if dialTCP != nil {
+		transport := &http2.Transport{
+			DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+				conn, err := dialTCP(ctx, network, endpoint.String())
+				if err != nil {
+					return nil, err
+				}
+				tlsConn := tls.Client(conn, tlsConfig)
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+				return tlsConn, nil
+			},
+		}
+		return &http.Client{Transport: transport}, nil
+	}
+
+	proxyURL, _ := http.ProxyFromEnvironment(&http.Request{URL: parsedURI})
 
 	if proxyURL == nil {
 		transport := &http2.Transport{

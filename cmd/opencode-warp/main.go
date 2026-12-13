@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -29,6 +31,14 @@ type poolAdapter struct {
 
 func (a poolAdapter) Acquire(ctx context.Context) (proxy.DialFunc, func(), error) {
 	df, rel, err := a.Pool.Acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return proxy.DialFunc(df), rel, nil
+}
+
+func (a poolAdapter) AcquireFor(ctx context.Context, key string) (proxy.DialFunc, func(), error) {
+	df, rel, err := a.Pool.AcquireFor(ctx, key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -60,8 +70,12 @@ func runCLI(args []string) int {
 		return cmdService(args[1:])
 	case "plugin":
 		return cmdPlugin(args[1:])
+	case "check-upstreams":
+		return cmdCheckUpstreams(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
 	case "repair":
-		return cmdRepair()
+		return cmdRepair(args[1:])
 	case "-h", "--help", "help":
 		printUsage()
 		return 0
@@ -83,6 +97,8 @@ Usage:
   opencode-warp run [--addr 127.0.0.1:0] [-- <args...>]
   opencode-warp service <on|off> [--addr 127.0.0.1:8118]
   opencode-warp plugin <install|uninstall>
+  opencode-warp check-upstreams [--prune] [--allow-same-colo] [--file <path>]
+  opencode-warp doctor [--fix] [--json]
   opencode-warp repair`)
 }
 
@@ -162,14 +178,22 @@ func cmdStart(args []string) int {
 		OnStatus: func() control.Status {
 			return buildStatus(listenAddr, pool.Status())
 		},
-		OnRotate: func(rctx context.Context) (control.RotateResponse, error) {
-			info, err := pool.Rotate(rctx)
+		OnRotateKey: func(rctx context.Context, key string) (control.RotateResponse, error) {
+			info, debounced, err := pool.RotateKey(rctx, key)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "%s [rotate] error: %v\n", time.Now().Format(time.RFC3339), err)
+				fmt.Fprintf(os.Stderr, "%s [rotate key=%s] error: %v\n", time.Now().Format(time.RFC3339), key, err)
 				return control.RotateResponse{}, err
 			}
 			line := formatSessionLine(info)
-			fmt.Printf("%s [rotate] -> %s\n", time.Now().Format(time.RFC3339), line)
+			if debounced {
+				return control.RotateResponse{
+					Rotated:   false,
+					Debounced: true,
+					SessionID: strconv.FormatUint(info.ID, 10),
+					Message:   line,
+				}, nil
+			}
+			fmt.Printf("%s [rotate key=%s] -> %s\n", time.Now().Format(time.RFC3339), key, line)
 			return control.RotateResponse{
 				Rotated:   true,
 				SessionID: strconv.FormatUint(info.ID, 10),
@@ -499,30 +523,230 @@ func uninstallTriggerPlugin() (string, error) {
 	return p, nil
 }
 
-func cmdRepair() int {
-	sp, err := config.ServiceJSONPath()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "service.json path: %v\n", err)
+func cmdRepair(args []string) int {
+	return cmdDoctor(append(append([]string(nil), args...), "--fix"))
+}
+
+type doctorCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"` // ok, warn, fail
+	Detail string `json:"detail"`
+	Fixed  bool   `json:"fixed,omitempty"`
+}
+
+func cmdDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fix := fs.Bool("fix", false, "repair fixable issues")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var checks []doctorCheck
+	ctrlAddr := config.ControlAddr()
+	st, statusErr := control.GetStatus(ctrlAddr)
+	daemonUp := statusErr == nil
+
+	// 1. Daemon & control socket / control.json check.
+	if daemonUp {
+		checks = append(checks, doctorCheck{
+			Name:   "daemon",
+			Status: "ok",
+			Detail: fmt.Sprintf("running on %s (%d distinct egress)", st.ProxyAddr, st.DistinctEgress),
+		})
+	} else {
+		c := doctorCheck{Name: "daemon", Status: "ok", Detail: "not running"}
+		if info, err := os.Lstat(ctrlAddr); err == nil {
+			if runtime.GOOS != "windows" && info.Mode()&os.ModeSocket != 0 {
+				if conn, derr := net.DialTimeout("unix", ctrlAddr, 200*time.Millisecond); derr == nil {
+					_ = conn.Close()
+				} else {
+					c.Status = "warn"
+					c.Detail = fmt.Sprintf("stale control socket at %s", ctrlAddr)
+					if *fix {
+						if rerr := os.Remove(ctrlAddr); rerr == nil {
+							c.Status = "ok"
+							c.Fixed = true
+							c.Detail = fmt.Sprintf("removed stale control socket %s", ctrlAddr)
+						} else {
+							c.Status = "fail"
+							c.Detail = fmt.Sprintf("remove stale socket %s: %v", ctrlAddr, rerr)
+						}
+					}
+				}
+			} else if runtime.GOOS == "windows" && info.Mode().IsRegular() {
+				c.Status = "warn"
+				c.Detail = fmt.Sprintf("stale control file at %s", ctrlAddr)
+				if *fix {
+					if rerr := os.Remove(ctrlAddr); rerr == nil {
+						c.Status = "ok"
+						c.Fixed = true
+						c.Detail = fmt.Sprintf("removed stale control file %s", ctrlAddr)
+					} else {
+						c.Status = "fail"
+						c.Detail = fmt.Sprintf("remove stale control file %s: %v", ctrlAddr, rerr)
+					}
+				}
+			}
+		}
+		checks = append(checks, c)
+	}
+
+	// 2. OpenCode service.json check.
+	if sp, err := config.ServiceJSONPath(); err != nil {
+		checks = append(checks, doctorCheck{Name: "service.json", Status: "fail", Detail: err.Error()})
+	} else if env, rerr := config.ReadServiceProxy(sp); rerr != nil {
+		// Never overwrite malformed service.json on --fix.
+		checks = append(checks, doctorCheck{
+			Name:   "service.json",
+			Status: "fail",
+			Detail: fmt.Sprintf("malformed %s: %v", sp, rerr),
+		})
+	} else {
+		hasProxy := env["HTTP_PROXY"] != "" || env["HTTPS_PROXY"] != "" ||
+			env["http_proxy"] != "" || env["https_proxy"] != "" ||
+			env["ALL_PROXY"] != "" || env["all_proxy"] != ""
+		switch {
+		case !daemonUp && hasProxy:
+			c := doctorCheck{
+				Name:   "service.json",
+				Status: "fail",
+				Detail: fmt.Sprintf("stranded proxy env in %s while daemon is stopped", sp),
+			}
+			if *fix {
+				if cerr := config.ClearServiceProxy(sp); cerr != nil {
+					c.Detail = fmt.Sprintf("clear %s: %v", sp, cerr)
+				} else {
+					c.Status = "ok"
+					c.Fixed = true
+					c.Detail = fmt.Sprintf("cleared stranded proxy env in %s", sp)
+				}
+			}
+			checks = append(checks, c)
+		case daemonUp && hasProxy && st.ProxyAddr != "" && env["HTTPS_PROXY"] != "http://"+st.ProxyAddr:
+			c := doctorCheck{
+				Name:   "service.json",
+				Status: "warn",
+				Detail: fmt.Sprintf("HTTPS_PROXY=%q mismatches daemon %s", env["HTTPS_PROXY"], st.ProxyAddr),
+			}
+			if *fix {
+				if serr := config.SetServiceProxy(sp, st.ProxyAddr); serr != nil {
+					c.Status = "fail"
+					c.Detail = fmt.Sprintf("update %s: %v", sp, serr)
+				} else {
+					c.Status = "ok"
+					c.Fixed = true
+					c.Detail = fmt.Sprintf("updated proxy env in %s to %s", sp, st.ProxyAddr)
+				}
+			}
+			checks = append(checks, c)
+		case hasProxy:
+			checks = append(checks, doctorCheck{Name: "service.json", Status: "ok", Detail: fmt.Sprintf("configured for %s", st.ProxyAddr)})
+		default:
+			checks = append(checks, doctorCheck{Name: "service.json", Status: "ok", Detail: "clean (no proxy env set)"})
+		}
+	}
+
+	// 3. Trigger plugin check.
+	if tp, err := triggerPluginPath(); err != nil {
+		checks = append(checks, doctorCheck{Name: "plugin", Status: "warn", Detail: err.Error()})
+	} else if got, rerr := os.ReadFile(tp); rerr != nil {
+		if os.IsNotExist(rerr) {
+			c := doctorCheck{Name: "plugin", Status: "warn", Detail: fmt.Sprintf("not installed at %s", tp)}
+			if *fix {
+				if _, ierr := installTriggerPlugin(); ierr != nil {
+					c.Status = "fail"
+					c.Detail = fmt.Sprintf("install plugin: %v", ierr)
+				} else {
+					c.Status = "ok"
+					c.Fixed = true
+					c.Detail = fmt.Sprintf("installed plugin at %s", tp)
+				}
+			}
+			checks = append(checks, c)
+		} else {
+			checks = append(checks, doctorCheck{Name: "plugin", Status: "warn", Detail: fmt.Sprintf("read %s: %v", tp, rerr)})
+		}
+	} else if !bytes.Equal(got, plugin.TriggerJS) {
+		c := doctorCheck{Name: "plugin", Status: "warn", Detail: fmt.Sprintf("stale plugin at %s", tp)}
+		if *fix {
+			if _, ierr := installTriggerPlugin(); ierr != nil {
+				c.Status = "fail"
+				c.Detail = fmt.Sprintf("update plugin: %v", ierr)
+			} else {
+				c.Status = "ok"
+				c.Fixed = true
+				c.Detail = fmt.Sprintf("updated plugin at %s", tp)
+			}
+		}
+		checks = append(checks, c)
+	} else {
+		checks = append(checks, doctorCheck{Name: "plugin", Status: "ok", Detail: fmt.Sprintf("up to date (%s)", tp)})
+	}
+
+	// 4. WARP profile check.
+	if wp, err := defaultWarpPath(); err != nil {
+		checks = append(checks, doctorCheck{Name: "warp.json", Status: "warn", Detail: err.Error()})
+	} else if info, serr := os.Stat(wp); serr != nil {
+		if os.IsNotExist(serr) {
+			checks = append(checks, doctorCheck{Name: "warp.json", Status: "ok", Detail: "not yet registered (auto-registers on start)"})
+		} else {
+			checks = append(checks, doctorCheck{Name: "warp.json", Status: "fail", Detail: serr.Error()})
+		}
+	} else if raw, rerr := os.ReadFile(wp); rerr != nil {
+		checks = append(checks, doctorCheck{Name: "warp.json", Status: "fail", Detail: rerr.Error()})
+	} else if !json.Valid(raw) {
+		checks = append(checks, doctorCheck{Name: "warp.json", Status: "fail", Detail: fmt.Sprintf("invalid JSON in %s", wp)})
+	} else if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		c := doctorCheck{Name: "warp.json", Status: "warn", Detail: fmt.Sprintf("permissions %04o on %s (want 0600)", info.Mode().Perm(), wp)}
+		if *fix {
+			if cerr := os.Chmod(wp, 0o600); cerr != nil {
+				c.Status = "fail"
+				c.Detail = fmt.Sprintf("chmod %s: %v", wp, cerr)
+			} else {
+				c.Status = "ok"
+				c.Fixed = true
+				c.Detail = fmt.Sprintf("tightened permissions to 0600 on %s", wp)
+			}
+		}
+		checks = append(checks, c)
+	} else {
+		checks = append(checks, doctorCheck{Name: "warp.json", Status: "ok", Detail: fmt.Sprintf("valid (%s)", wp)})
+	}
+
+	// 5. Upstreams file check.
+	if up, err := warp.UpstreamsFilePath(); err == nil {
+		entries := warp.LoadUpstreamFileOnly(up)
+		checks = append(checks, doctorCheck{
+			Name:   "upstreams",
+			Status: "ok",
+			Detail: fmt.Sprintf("%d entries in %s", len(entries), up),
+		})
+	}
+
+	hasFail := false
+	for _, c := range checks {
+		if c.Status == "fail" {
+			hasFail = true
+			break
+		}
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{"ok": !hasFail, "checks": checks})
+	} else {
+		for _, c := range checks {
+			tag := c.Status
+			if c.Fixed {
+				tag = "fixed"
+			}
+			fmt.Printf("[%s] %s: %s\n", tag, c.Name, c.Detail)
+		}
+	}
+	if hasFail {
 		return 1
 	}
-	env, err := config.ReadServiceProxy(sp)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "read service.json: %v\n", err)
-		return 1
-	}
-	if len(env) == 0 {
-		fmt.Printf("nothing to repair (no proxy env set in %s)\n", sp)
-		return 0
-	}
-	if _, err := control.GetStatus(config.ControlAddr()); err == nil {
-		fmt.Fprintln(os.Stderr, "daemon is running; use `opencode-warp stop --service` instead of repair")
-		return 1
-	}
-	if err := config.ClearServiceProxy(sp); err != nil {
-		fmt.Fprintf(os.Stderr, "repair service.json: %v\n", err)
-		return 1
-	}
-	fmt.Printf("repaired %s (cleared stranded proxy env)\n", sp)
 	return 0
 }
 
@@ -559,6 +783,66 @@ func buildStatus(listenAddr string, sessions []warp.SessionInfo) control.Status 
 	}
 	st.DistinctEgress = len(seen)
 	return st
+}
+
+func cmdCheckUpstreams(args []string) int {
+	fs := flag.NewFlagSet("check-upstreams", flag.ContinueOnError)
+	prune := fs.Bool("prune", false, "overwrite upstreams file with only verified proxies")
+	allowSame := fs.Bool("allow-same-colo", false, "keep proxies exiting at local DEL colo")
+	filePath := fs.String("file", "", "path to upstreams list file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	path := *filePath
+	if path == "" {
+		var err error
+		path, err = warp.UpstreamsFilePath()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "upstreams path: %v\n", err)
+			return 1
+		}
+	}
+	raw := warp.LoadUpstreamList(path)
+	if *prune {
+		raw = warp.LoadUpstreamFileOnly(path)
+	}
+	if len(raw) == 0 {
+		fmt.Printf("no upstreams found (checked OPENCODE_WARP_UPSTREAMS and %s)\n", path)
+		return 0
+	}
+	warpPath, err := defaultWarpPath()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warp config path: %v\n", err)
+		return 1
+	}
+	tlsCfg, masqueTarget, err := warp.NewIdentityTLSConfig(warpPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init warp tls: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	verified := warp.FilterUpstreams(ctx, raw, warp.FilterOptions{
+		AllowSameColo: *allowSame,
+		TLSConfig:     tlsCfg,
+		MasqueTarget:  masqueTarget,
+	})
+	fmt.Printf("curated %d/%d upstreams:\n", len(verified), len(raw))
+	for _, u := range verified {
+		fmt.Printf("  %-32s colo=%-4s rtt=%4dms ip=%s\n", u.Label, u.Colo, u.RTT.Milliseconds(), u.ProxyEgress)
+	}
+	if *prune {
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "skipping prune: curation did not finish (%v)\n", ctx.Err())
+			return 1
+		}
+		if err := warp.PruneUpstreamsFile(path, verified); err != nil {
+			fmt.Fprintf(os.Stderr, "prune %s: %v\n", path, err)
+			return 1
+		}
+		fmt.Printf("pruned %s (%d entries kept)\n", path, len(verified))
+	}
+	return 0
 }
 
 func formatSessionLine(s warp.SessionInfo) string {

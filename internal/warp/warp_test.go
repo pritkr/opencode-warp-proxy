@@ -116,7 +116,7 @@ func poolWithCurrent(t *testing.T, p *Pool) *sessionState {
 		t.Fatalf("create initial session: %v", err)
 	}
 	p.mu.Lock()
-	p.current = sess
+	p.active = []*sessionState{sess}
 	p.mu.Unlock()
 	return sess
 }
@@ -181,7 +181,10 @@ func TestDialRecoveryAfterSessionFailure(t *testing.T) {
 		t.Fatalf("new session dialed %v, want [example.com:443]", got)
 	}
 	p.mu.Lock()
-	second := p.current
+	var second *sessionState
+	if len(p.active) > 0 {
+		second = p.active[0]
+	}
 	p.mu.Unlock()
 	if second == nil || second == first {
 		t.Fatalf("current after recovery = %v, want new session", second)
@@ -236,7 +239,10 @@ func TestDialRecoveryFailureReturnsOriginalError(t *testing.T) {
 		t.Fatalf("created %d sessions, want 2 (initial + one rotate candidate, no retry loop)", len(created))
 	}
 	p.mu.Lock()
-	cur := p.current
+	var cur *sessionState
+	if len(p.active) > 0 {
+		cur = p.active[0]
+	}
 	p.mu.Unlock()
 	if cur == nil || cur == first {
 		t.Fatalf("current after failed recovery = %v, want newest session", cur)
@@ -608,5 +614,149 @@ func TestRotateClosesPinnedConns(t *testing.T) {
 	}
 	if _, werr := conn.Write([]byte("ping")); werr == nil {
 		t.Fatal("conn.Write succeeded after Rotate; want closed conn")
+	}
+}
+
+func TestAcquireForStickyAndRotateKeyIsolated(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac1:1::1", colo: "DEL"},
+		{v6: "2a09:bac5:1::1", colo: "DEL"},
+		{v6: "2a09:bac5:2::2", colo: "SIN"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+
+	// Seed 2 active slots.
+	p.createMu.Lock()
+	s1, err := p.createSessionLocked(context.Background())
+	if err != nil {
+		p.createMu.Unlock()
+		t.Fatalf("create s1: %v", err)
+	}
+	s2, err := p.createSessionLocked(context.Background())
+	p.createMu.Unlock()
+	if err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	p.mu.Lock()
+	p.active = []*sessionState{s1, s2}
+	p.mu.Unlock()
+
+	dA, relA, err := p.AcquireFor(context.Background(), "ses-A")
+	if err != nil {
+		t.Fatalf("AcquireFor ses-A: %v", err)
+	}
+	defer relA()
+	cA, err := dA(context.Background(), "tcp", "opencode.ai:443")
+	if err != nil {
+		t.Fatalf("dial A: %v", err)
+	}
+	defer func() { _ = cA.Close() }()
+
+	dB, relB, err := p.AcquireFor(context.Background(), "ses-B")
+	if err != nil {
+		t.Fatalf("AcquireFor ses-B: %v", err)
+	}
+	defer relB()
+	cB, err := dB(context.Background(), "tcp", "opencode.ai:443")
+	if err != nil {
+		t.Fatalf("dial B: %v", err)
+	}
+	defer func() { _ = cB.Close() }()
+
+	// Sticky check: another AcquireFor("ses-A") must stay on the same slot.
+	dA2, relA2, err := p.AcquireFor(context.Background(), "ses-A")
+	if err != nil {
+		t.Fatalf("AcquireFor ses-A 2: %v", err)
+	}
+	defer relA2()
+	if _, err := dA2(context.Background(), "tcp", "opencode.ai:443"); err != nil {
+		t.Fatalf("dial A2: %v", err)
+	}
+	// s1 had 2 dials for ses-A; s2 had 1 dial for ses-B.
+	created := ff.snapshot()
+	if len(created[0].dialed()) != 2 || len(created[1].dialed()) != 1 {
+		t.Fatalf("sticky routing failed: s1 dials=%d s2 dials=%d", len(created[0].dialed()), len(created[1].dialed()))
+	}
+
+	// Rotate ONLY ses-A's slot: s1 must be draining with 0 tracked conns,
+	// while s2 must stay non-draining with cB still tracked & dialer open!
+	info, debounced, err := p.RotateKey(context.Background(), "ses-A")
+	if err != nil || debounced {
+		t.Fatalf("RotateKey(ses-A) = (%+v, %v, %v), want rotated", info, debounced, err)
+	}
+	if !s1.draining.Load() {
+		t.Fatal("s1.draining = false after RotateKey(ses-A), want true")
+	}
+	s1.connMu.Lock()
+	s1Conns := len(s1.conns)
+	s1.connMu.Unlock()
+	if s1Conns != 0 {
+		t.Fatalf("s1 tracked conns = %d after RotateKey(ses-A), want 0", s1Conns)
+	}
+	if s2.draining.Load() || created[1].closed.Load() {
+		t.Fatalf("innocent s2 affected: draining=%v dialerClosed=%v", s2.draining.Load(), created[1].closed.Load())
+	}
+	s2.connMu.Lock()
+	s2Conns := len(s2.conns)
+	s2.connMu.Unlock()
+	if s2Conns != 1 {
+		t.Fatalf("s2 tracked conns = %d, want 1 (innocent conn preserved)", s2Conns)
+	}
+}
+
+func TestRotateKeyStandbyAndConcurrentDebounce(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac1:1::1", colo: "DEL"},
+		{v6: "2a09:bac5:2::2", colo: "SIN"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+
+	p.createMu.Lock()
+	s1, err := p.createSessionLocked(context.Background())
+	if err != nil {
+		p.createMu.Unlock()
+		t.Fatalf("create s1: %v", err)
+	}
+	sb, err := p.createSessionLocked(context.Background())
+	p.createMu.Unlock()
+	if err != nil {
+		t.Fatalf("create sb: %v", err)
+	}
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.standby = []*sessionState{sb}
+	p.mu.Unlock()
+
+	_, rel1, err := p.AcquireFor(context.Background(), "ses-1")
+	if err != nil {
+		t.Fatalf("AcquireFor ses-1: %v", err)
+	}
+	defer rel1()
+	_, rel2, err := p.AcquireFor(context.Background(), "ses-2")
+	if err != nil {
+		t.Fatalf("AcquireFor ses-2: %v", err)
+	}
+	defer rel2()
+
+	// Rotate ses-1: should promote standby sb without calling factory again.
+	before := len(ff.snapshot())
+	info1, deb1, err := p.RotateKey(context.Background(), "ses-1")
+	if err != nil || deb1 || info1.ID != sb.info.ID {
+		t.Fatalf("RotateKey(ses-1) = (%+v, %v, %v), want standby ID %d", info1, deb1, err, sb.info.ID)
+	}
+	if after := len(ff.snapshot()); after != before {
+		t.Fatalf("standby promotion called factory (%d -> %d)", before, after)
+	}
+
+	// Simulate ses-2 still holding a stale reference to s1 and calling RotateKey:
+	// should debounce to sb without creating another session.
+	p.mu.Lock()
+	p.setBindingLocked("ses-2", s1, time.Now())
+	p.mu.Unlock()
+	info2, deb2, err := p.RotateKey(context.Background(), "ses-2")
+	if err != nil || !deb2 || info2.ID != sb.info.ID {
+		t.Fatalf("RotateKey(ses-2) = (%+v, %v, %v), want debounced=true ID=%d", info2, deb2, err, sb.info.ID)
 	}
 }

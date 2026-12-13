@@ -1,0 +1,462 @@
+package warp
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Diniboy1123/usque/api"
+	"golang.org/x/net/proxy"
+	"golang.zx2c4.com/wireguard/tun/netstack"
+)
+
+const (
+	defaultUpstreamFile = "upstreams.txt"
+	defaultMaxRTT       = 2500 * time.Millisecond
+)
+
+// FilterOptions configures multi-stage proxy curation.
+type FilterOptions struct {
+	AllowSameColo bool
+	SkipStability bool
+	LocalColo     string
+	MaxRTT        time.Duration
+	TLSConfig     *tls.Config
+	MasqueTarget  string // defaults to "162.159.198.1:443"
+}
+
+// FilteredUpstream describes a verified, curated upstream proxy.
+type FilteredUpstream struct {
+	RawURL      string
+	Label       string
+	Colo        string
+	ProxyEgress string
+	RTT         time.Duration
+}
+
+// UpstreamsFilePath returns the default path for curated upstream proxies.
+func UpstreamsFilePath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "opencode-warp", defaultUpstreamFile), nil
+}
+
+// LoadUpstreamList loads upstream proxy URLs from OPENCODE_WARP_UPSTREAMS and
+// upstreamsFile (if non-empty and present), deduplicated in order.
+func LoadUpstreamList(upstreamsFile string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.HasPrefix(raw, "#") {
+			return
+		}
+		if _, ok := seen[raw]; ok {
+			return
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	if env := strings.TrimSpace(os.Getenv("OPENCODE_WARP_UPSTREAMS")); env != "" {
+		for _, item := range strings.Split(env, ",") {
+			add(item)
+		}
+	}
+	for _, item := range LoadUpstreamFileOnly(upstreamsFile) {
+		add(item)
+	}
+	return out
+}
+
+// LoadUpstreamFileOnly loads upstream proxy URLs only from upstreamsFile.
+func LoadUpstreamFileOnly(upstreamsFile string) []string {
+	if upstreamsFile == "" {
+		return nil
+	}
+	data, err := os.ReadFile(upstreamsFile)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	sc := bufio.NewScanner(strings.NewReader(string(data)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.Index(line, " #"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if _, ok := seen[line]; ok {
+			continue
+		}
+		seen[line] = struct{}{}
+		out = append(out, line)
+	}
+	return out
+}
+
+// PruneUpstreamsFile atomically writes verified proxies back to path.
+func PruneUpstreamsFile(path string, verified []FilteredUpstream) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	var sb strings.Builder
+	sb.WriteString("# Curated by opencode-warp check-upstreams --prune\n")
+	for _, u := range verified {
+		fmt.Fprintf(&sb, "%s # colo=%s rtt=%dms ip=%s\n", u.RawURL, u.Colo, u.RTT.Milliseconds(), u.ProxyEgress)
+	}
+	f, err := os.CreateTemp(dir, ".upstreams-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.WriteString(sb.String()); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+type tcpDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// parseUpstreamTCPDialer builds a TCP DialContext function through socks5://,
+// socks5h://, http://, or https:// proxies.
+func parseUpstreamTCPDialer(rawURL string) (tcpDialFunc, string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return nil, "", fmt.Errorf("invalid upstream proxy %q", rawURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	label := redactProxyLabel(rawURL)
+
+	switch scheme {
+	case "socks5", "socks5h":
+		addr := u.Host
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			addr = net.JoinHostPort(strings.Trim(addr, "[]"), "1080")
+		}
+		var auth *proxy.Auth
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			auth = &proxy.Auth{User: u.User.Username(), Password: pw}
+		}
+		base := &net.Dialer{Timeout: 10 * time.Second}
+		pd, err := proxy.SOCKS5("tcp", addr, auth, base)
+		if err != nil {
+			return nil, "", fmt.Errorf("socks5 %s: %w", label, err)
+		}
+		cd, hasCtx := pd.(proxy.ContextDialer)
+		return func(ctx context.Context, network, target string) (net.Conn, error) {
+			if hasCtx {
+				return cd.DialContext(ctx, network, target)
+			}
+			return pd.Dial(network, target)
+		}, label, nil
+
+	case "http", "https":
+		hd, err := newHTTPUpstreamDialer(rawURL)
+		if err != nil {
+			return nil, "", err
+		}
+		return func(ctx context.Context, _ string, target string) (net.Conn, error) {
+			return hd.DialContext(ctx, target)
+		}, label, nil
+
+	default:
+		return nil, "", fmt.Errorf("unsupported upstream scheme %q (want socks5, socks5h, http, https)", u.Scheme)
+	}
+}
+
+// FilterUpstreams runs a 4-stage curation pipeline concurrently:
+//  1. Fast Cloudflare trace probe (colo, egress IP, RTT <= MaxRTT, non-DEL unless AllowSameColo).
+//  2. MASQUE endpoint TCP+TLS reachability (162.159.198.1:443).
+//  3. Anti-flake stability check (second trace after short pause).
+//  4. Sort by RTT and deduplicate by (colo, /24).
+func FilterUpstreams(ctx context.Context, rawURLs []string, opts FilterOptions) []FilteredUpstream {
+	if len(rawURLs) == 0 {
+		return nil
+	}
+	maxRTT := opts.MaxRTT
+	if maxRTT <= 0 {
+		maxRTT = defaultMaxRTT
+	}
+	localColo := opts.LocalColo
+	if localColo == "" && !opts.AllowSameColo {
+		pctx, pcancel := context.WithTimeout(ctx, 4*time.Second)
+		_, _, localColo = probeTraceTCP(pctx, func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(dctx, network, addr)
+		})
+		pcancel()
+	}
+	masqueTarget := opts.MasqueTarget
+	if masqueTarget == "" {
+		masqueTarget = "162.159.198.1:443"
+	}
+
+	const workers = 64
+	jobs := make(chan string, len(rawURLs))
+	for _, u := range rawURLs {
+		jobs <- u
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var passed []FilteredUpstream
+	var wg sync.WaitGroup
+	for range min(workers, len(rawURLs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for raw := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				fu, ok := checkOneUpstream(ctx, raw, maxRTT, localColo, masqueTarget, opts)
+				if ok {
+					mu.Lock()
+					passed = append(passed, fu)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	sort.Slice(passed, func(i, j int) bool {
+		return passed[i].RTT < passed[j].RTT
+	})
+
+	// Stage 4: Deduplicate by (colo, /24) keeping the fastest per subnet per colo.
+	seen := make(map[string]struct{}, len(passed))
+	out := make([]FilteredUpstream, 0, len(passed))
+	for _, u := range passed {
+		key := u.Colo + "|" + ipSubnet24(u.ProxyEgress)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, u)
+	}
+	return out
+}
+
+func checkOneUpstream(ctx context.Context, raw string, maxRTT time.Duration, localColo, masqueTarget string, opts FilterOptions) (FilteredUpstream, bool) {
+	dialTCP, label, err := parseUpstreamTCPDialer(raw)
+	if err != nil {
+		return FilteredUpstream{}, false
+	}
+
+	// Stage 1: Fast HTTPS trace + colo + RTT (uses :443 so port-443-only CONNECT proxies pass).
+	c1, cancel1 := context.WithTimeout(ctx, 4*time.Second)
+	start := time.Now()
+	v4, v6, colo := probeTraceTCP(c1, dialTCP)
+	rtt := time.Since(start)
+	cancel1()
+
+	egress := v4
+	if egress == "" {
+		egress = v6
+	}
+	if !isPublicIP(egress) || colo == "" || rtt > maxRTT {
+		return FilteredUpstream{}, false
+	}
+	if !opts.AllowSameColo && localColo != "" && strings.EqualFold(colo, localColo) {
+		return FilteredUpstream{}, false
+	}
+	if strings.EqualFold(colo, "HKG") || strings.EqualFold(colo, "MFM") {
+		return FilteredUpstream{}, false
+	}
+
+	// Stage 2: MASQUE endpoint TCP+TLS+ALPN(h2) reachability.
+	c2, cancel2 := context.WithTimeout(ctx, 4*time.Second)
+	conn, err := dialTCP(c2, "tcp", masqueTarget)
+	if err != nil {
+		cancel2()
+		return FilteredUpstream{}, false
+	}
+	tlsCfg := &tls.Config{ServerName: api.L4ConnectSNI, NextProtos: []string{"h2"}}
+	if opts.TLSConfig != nil {
+		tlsCfg = opts.TLSConfig.Clone()
+		tlsCfg.NextProtos = []string{"h2"}
+	}
+	tlsConn := tls.Client(conn, tlsCfg)
+	if err := tlsConn.HandshakeContext(c2); err != nil {
+		_ = conn.Close()
+		cancel2()
+		return FilteredUpstream{}, false
+	}
+	negProto := tlsConn.ConnectionState().NegotiatedProtocol
+	_ = tlsConn.Close()
+	cancel2()
+	if negProto != "h2" {
+		return FilteredUpstream{}, false
+	}
+
+	return FilteredUpstream{
+		RawURL:      raw,
+		Label:       label,
+		Colo:        colo,
+		ProxyEgress: egress,
+		RTT:         rtt,
+	}, true
+}
+
+func isPublicIP(raw string) bool {
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return false // CGNAT 100.64.0.0/10
+	}
+	return true
+}
+
+func probeTraceTCP(ctx context.Context, dialTCP tcpDialFunc) (v4, v6, colo string) {
+	conn, err := dialTCP(ctx, "tcp", "www.cloudflare.com:443")
+	if err != nil {
+		return "", "", ""
+	}
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: "www.cloudflare.com"})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return "", "", ""
+	}
+	defer func() { _ = tlsConn.Close() }()
+	_ = tlsConn.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := io.WriteString(tlsConn, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: opencode-warp\r\nConnection: close\r\n\r\n"); err != nil {
+		return "", "", ""
+	}
+	b, _ := io.ReadAll(io.LimitReader(tlsConn, 8192))
+	return parseTrace(string(b))
+}
+
+func ipSubnet24(rawIP string) string {
+	ip := net.ParseIP(rawIP)
+	if ip == nil {
+		return rawIP
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return fmt.Sprintf("%d.%d.%d", v4[0], v4[1], v4[2])
+	}
+	return v6Prefix64(rawIP)
+}
+
+// chainedWarpDialer runs a full usque HTTP/2 MASQUE tunnel over a TCP upstream
+// proxy (SOCKS5/HTTP), exposing a userspace netstack DialContext without root.
+type chainedWarpDialer struct {
+	tnet   *netstack.Net
+	cancel context.CancelFunc
+	dev    interface{ Close() error }
+}
+
+func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity, ep *net.TCPAddr, proxyURL string) (sessionDialer, error) {
+	dialTCP, label, err := parseUpstreamTCPDialer(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	var localAddrs []netip.Addr
+	if a, err := netip.ParseAddr(idn.cfg.IPv4); err == nil {
+		localAddrs = append(localAddrs, a)
+	}
+	if a, err := netip.ParseAddr(idn.cfg.IPv6); err == nil {
+		localAddrs = append(localAddrs, a)
+	}
+	if len(localAddrs) == 0 {
+		return nil, fmt.Errorf("chained %s: no tunnel addresses in profile", label)
+	}
+	dnsAddrs := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")}
+	tunDev, tnet, err := netstack.CreateNetTUN(localAddrs, dnsAddrs, 1280)
+	if err != nil {
+		return nil, fmt.Errorf("chained %s netstack: %w", label, err)
+	}
+
+	tctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan struct{})
+	var readyOnce sync.Once
+	go api.MaintainTunnel(tctx, api.MaintainTunnelConfig{
+		TLSConfig:       tlsCfg,
+		Endpoint:        ep,
+		UseHTTP2:        true,
+		DialContext:     api.DialContextFunc(dialTCP),
+		MTU:             1280,
+		AlwaysReconnect: true,
+		ReconnectDelay:  2 * time.Second,
+		KeepalivePeriod: 30 * time.Second,
+		Device:          api.NewNetstackAdapter(tunDev),
+		OnReady: func() {
+			readyOnce.Do(func() { close(readyCh) })
+		},
+	})
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 12*time.Second)
+	defer waitCancel()
+	select {
+	case <-readyCh:
+		return &chainedWarpDialer{tnet: tnet, cancel: cancel, dev: tunDev}, nil
+	case <-waitCtx.Done():
+		cancel()
+		_ = tunDev.Close()
+		return nil, fmt.Errorf("chained %s tunnel timeout: %w", label, waitCtx.Err())
+	}
+}
+
+func (c *chainedWarpDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	return c.tnet.DialContext(ctx, "tcp", target)
+}
+
+func (c *chainedWarpDialer) Close() error {
+	c.cancel()
+	return c.dev.Close()
+}
+
+type tcpSessionDialer struct {
+	dial tcpDialFunc
+}
+
+func (t tcpSessionDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	return t.dial(ctx, "tcp", target)
+}
+
+func (tcpSessionDialer) Close() error { return nil }

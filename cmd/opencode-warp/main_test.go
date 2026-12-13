@@ -1,8 +1,10 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/pritkr/opencode-warp-proxy/internal/config"
@@ -71,5 +73,68 @@ func TestCheckStrandedLowercaseEnv(t *testing.T) {
 	}
 	if !checkStrandedServiceEnv() {
 		t.Fatal("checkStrandedServiceEnv() = false for lowercase http_proxy, want true")
+	}
+}
+
+func TestDoctorChecksAndFix(t *testing.T) {
+	xdg := t.TempDir()
+	appDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_DATA_HOME", appDir)
+	t.Setenv("APPDATA", appDir)
+	t.Setenv("USERPROFILE", appDir)
+	t.Setenv("HOME", t.TempDir())
+
+	sockPath := filepath.Join(t.TempDir(), "stale.sock")
+	if runtime.GOOS != "windows" {
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Remove listener fd without unlinking or create a dummy socket;
+		// net.UnixListener.Close unlinks by default, so test SetUnlinkOnClose(false).
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		_ = ln.Close()
+		t.Setenv("OPENCODE_WARP_CONTROL", sockPath)
+	} else {
+		t.Setenv("OPENCODE_WARP_CONTROL", filepath.Join(t.TempDir(), "nonexistent.json"))
+	}
+
+	sp := filepath.Join(xdg, "opencode", "service.json")
+	if code := runCLI([]string{"service", "on", "--addr", "127.0.0.1:18118"}); code != 0 {
+		t.Fatalf("service on code = %d, want 0", code)
+	}
+
+	// Stranded service.json should fail `doctor` without --fix.
+	if code := runCLI([]string{"doctor"}); code == 0 {
+		t.Fatal("doctor returned 0 with stranded service.json, want non-zero")
+	}
+
+	// `doctor --fix` should clear stranded service.json, remove stale socket, and pass.
+	if code := runCLI([]string{"doctor", "--fix"}); code != 0 {
+		t.Fatalf("doctor --fix code = %d, want 0", code)
+	}
+	if checkStrandedServiceEnv() {
+		t.Fatal("checkStrandedServiceEnv() = true after doctor --fix")
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+			t.Fatalf("stale socket %s still exists after doctor --fix: err=%v", sockPath, err)
+		}
+	}
+
+	// Malformed service.json must not be overwritten by `doctor --fix`.
+	malformed := `{"env": {broken`
+	if err := os.WriteFile(sp, []byte(malformed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := runCLI([]string{"doctor", "--fix"}); code == 0 {
+		t.Fatal("doctor --fix returned 0 with malformed service.json, want non-zero")
+	}
+	got, err := os.ReadFile(sp)
+	if err != nil || string(got) != malformed {
+		t.Fatalf("malformed service.json was modified: got=%q err=%v", string(got), err)
 	}
 }

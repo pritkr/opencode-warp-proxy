@@ -19,7 +19,7 @@ import (
 )
 
 // DefaultCooldown is the minimum interval between accepted /rotate calls.
-const DefaultCooldown = 4 * time.Second
+const DefaultCooldown = 800 * time.Millisecond
 
 const (
 	appDirName    = "opencode-warp"
@@ -72,9 +72,10 @@ type Config struct {
 	// Zero defaults to DefaultCooldown; negative values disable debouncing.
 	Cooldown time.Duration
 
-	OnStatus func() Status
-	OnRotate func(ctx context.Context) (RotateResponse, error)
-	OnStop   func()
+	OnStatus    func() Status
+	OnRotate    func(ctx context.Context) (RotateResponse, error)
+	OnRotateKey func(ctx context.Context, key string) (RotateResponse, error)
+	OnStop      func()
 }
 
 type controlInfo struct {
@@ -93,11 +94,12 @@ type Server struct {
 	ln   net.Listener
 	http *http.Server
 
-	mu         sync.Mutex
-	stopOnce   sync.Once
-	rotating   bool
-	rotations  int64
-	lastRotate time.Time
+	mu              sync.Mutex
+	stopOnce        sync.Once
+	rotatingKeys    map[string]bool
+	lastRotateByKey map[string]time.Time
+	rotations       int64
+	lastRotate      time.Time
 
 	closeOnce sync.Once
 	cleanup   func()
@@ -142,13 +144,15 @@ func NewServer(addr string, cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		addr:      addr,
-		token:     token,
-		cooldown:  cooldown,
-		cfg:       cfg,
-		startedAt: time.Now(),
-		ln:        ln,
-		cleanup:   cleanup,
+		addr:            addr,
+		token:           token,
+		cooldown:        cooldown,
+		cfg:             cfg,
+		startedAt:       time.Now(),
+		ln:              ln,
+		cleanup:         cleanup,
+		rotatingKeys:    make(map[string]bool),
+		lastRotateByKey: make(map[string]time.Time),
 	}
 
 	mux := http.NewServeMux()
@@ -228,15 +232,32 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+type rotateRequest struct {
+	Key string `json:"key,omitempty"`
+}
+
 func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 
+	var reqBody rotateRequest
+	if r.Body != nil {
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if len(bytes.TrimSpace(b)) > 0 {
+			_ = json.Unmarshal(b, &reqBody)
+		}
+	}
+	debounceKey := reqBody.Key
+	if debounceKey == "" {
+		debounceKey = "_global"
+	}
+
 	s.mu.Lock()
 	now := time.Now()
-	if s.rotating || (s.cooldown > 0 && !s.lastRotate.IsZero() && now.Sub(s.lastRotate) < s.cooldown) {
+	last := s.lastRotateByKey[debounceKey]
+	if s.rotatingKeys[debounceKey] || (s.cooldown > 0 && !last.IsZero() && now.Sub(last) < s.cooldown) {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, RotateResponse{
 			Rotated:   false,
@@ -245,7 +266,7 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	s.rotating = true
+	s.rotatingKeys[debounceKey] = true
 	s.mu.Unlock()
 
 	var (
@@ -258,7 +279,9 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 				err = fmt.Errorf("rotate panic: %v", rec)
 			}
 		}()
-		if s.cfg.OnRotate != nil {
+		if s.cfg.OnRotateKey != nil {
+			resp, err = s.cfg.OnRotateKey(r.Context(), reqBody.Key)
+		} else if s.cfg.OnRotate != nil {
 			resp, err = s.cfg.OnRotate(r.Context())
 		} else {
 			resp = RotateResponse{Rotated: true}
@@ -266,12 +289,23 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	s.mu.Lock()
-	s.rotating = false
+	delete(s.rotatingKeys, debounceKey)
 	// Stamp every attempt (including errors/panics) so a failing rotate
 	// path cannot be hammered without cooldown.
-	s.lastRotate = time.Now()
-	if err == nil {
+	nowDone := time.Now()
+	s.lastRotateByKey[debounceKey] = nowDone
+	if len(s.lastRotateByKey) > 1024 {
+		for k, t := range s.lastRotateByKey {
+			if nowDone.Sub(t) > s.cooldown*4 {
+				delete(s.lastRotateByKey, k)
+			}
+		}
+	}
+	if err == nil && resp.Rotated {
+		s.lastRotate = nowDone
 		s.rotations++
+	} else if err != nil {
+		s.lastRotate = nowDone
 	}
 	s.mu.Unlock()
 

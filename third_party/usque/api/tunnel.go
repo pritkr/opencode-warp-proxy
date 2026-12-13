@@ -170,6 +170,8 @@ type MaintainTunnelConfig struct {
 	ReconnectDelay    time.Duration
 	AlwaysReconnect   bool
 	UseHTTP2          bool
+	DialContext       DialContextFunc
+	OnReady           func()
 	// OnConnect is a path to an executable run after every successful tunnel
 	// connect. It is exec'd directly (no shell, no args) and runs fire-and-forget.
 	OnConnect string
@@ -254,13 +256,14 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		}
 
 		log.Printf("Establishing MASQUE connection to %s", cfg.Endpoint)
-		udpConn, tr, ipConn, rsp, err := ConnectTunnel(
+		udpConn, tr, ipConn, rsp, err := ConnectTunnelWithDialer(
 			ctx,
 			cfg.TLSConfig,
 			internal.DefaultQuicConfig(cfg.KeepalivePeriod, cfg.InitialPacketSize),
 			internal.ConnectURI,
 			cfg.Endpoint,
 			cfg.UseHTTP2,
+			cfg.DialContext,
 		)
 		if err != nil {
 			log.Printf("Failed to connect tunnel: %v", err)
@@ -294,6 +297,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		}
 
 		log.Println("Connected to MASQUE server")
+		if cfg.OnReady != nil {
+			cfg.OnReady()
+		}
 
 		if cfg.OnConnect != "" {
 			env := cloneHookEnv(cfg.HookEnv)
@@ -375,7 +381,11 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			}
 		}()
 
+		stopClose := context.AfterFunc(pumpCtx, func() {
+			_ = ipConn.Close()
+		})
 		err = <-errChan
+		stopClose()
 		log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
 
 		if cfg.OnDisconnect != "" {
