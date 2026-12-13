@@ -37,12 +37,12 @@ var errClosed = errors.New("warp pool closed")
 
 // SessionInfo is a snapshot of one pooled session.
 type SessionInfo struct {
-	ID          uint64 `json:"id"`
-	Endpoint    string `json:"endpoint"`
-	Transport   string `json:"transport"`
-	EgressV4    string `json:"egress_v4,omitempty"`
-	EgressV6    string `json:"egress_v6,omitempty"`
-	Colo        string `json:"colo,omitempty"`
+	ID          uint64    `json:"id"`
+	Endpoint    string    `json:"endpoint"`
+	Transport   string    `json:"transport"`
+	EgressV4    string    `json:"egress_v4,omitempty"`
+	EgressV6    string    `json:"egress_v6,omitempty"`
+	Colo        string    `json:"colo,omitempty"`
 	ActiveConns int64     `json:"active_conns"`
 	Active      bool      `json:"active"`
 	CreatedAt   time.Time `json:"-"`
@@ -155,38 +155,38 @@ type bindingEntry struct {
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
 type Pool struct {
-	mu                  sync.Mutex
-	createMu            sync.Mutex
-	sessions            []*sessionState
-	active              []*sessionState
-	standby             []*sessionState
-	bindings            map[string]bindingEntry
-	replacedBy          map[uint64]*sessionState
-	nextID              uint64
-	epIdx               int
-	rrIdx               int
-	minActive           int
-	maxActive           int
-	standbyTarget       int
-	bgEnabled           bool
-	stopOnce            sync.Once
-	stopCh              chan struct{}
-	wakeCh              chan struct{}
-	endpoints           []endpoint
-	chainedEndpoints    []endpoint
-	chainedIdx          int
-	cooldowns           map[string]time.Time
-	coloHits            map[string][]time.Time
-	upstreamFails       map[string]int
-	factory             sessionFactory
-	probe               probeFunc
-	closed              bool
-	tlsCfg              *tls.Config
-	masqueTCPEP         *net.TCPAddr
-	localColo           string
-	upstreamsPath       string
-	lastUpstreamsMod    time.Time
-	curateMu            sync.Mutex
+	mu               sync.Mutex
+	createMu         sync.Mutex
+	sessions         []*sessionState
+	active           []*sessionState
+	standby          []*sessionState
+	bindings         map[string]bindingEntry
+	replacedBy       map[uint64]*sessionState
+	nextID           uint64
+	epIdx            int
+	rrIdx            int
+	minActive        int
+	maxActive        int
+	standbyTarget    int
+	bgEnabled        bool
+	stopOnce         sync.Once
+	stopCh           chan struct{}
+	wakeCh           chan struct{}
+	endpoints        []endpoint
+	chainedEndpoints []endpoint
+	chainedIdx       int
+	cooldowns        map[string]time.Time
+	coloHits         map[string][]time.Time
+	upstreamFails    map[string]int
+	factory          sessionFactory
+	probe            probeFunc
+	closed           bool
+	tlsCfg           *tls.Config
+	masqueTCPEP      *net.TCPAddr
+	localColo        string
+	upstreamsPath    string
+	lastUpstreamsMod time.Time
+	curateMu         sync.Mutex
 }
 
 func (p *Pool) coolLocked(key string, ttl time.Duration, now time.Time) {
@@ -549,7 +549,7 @@ func poolBoundsFromEnv() (int, int) {
 func (p *Pool) startBackground() {
 	p.triggerWake()
 	go p.maintenanceLoop()
-	if p.upstreamsPath != "" || strings.TrimSpace(os.Getenv("OPENCODE_WARP_UPSTREAMS")) != "" {
+	if !UpstreamsDisabled() && (p.upstreamsPath != "" || strings.TrimSpace(os.Getenv("OPENCODE_WARP_UPSTREAMS")) != "") {
 		go p.reCurateLoop()
 	}
 }
@@ -683,24 +683,31 @@ func realFactory(tlsCfg *tls.Config, idn *identity) sessionFactory {
 	}
 }
 
-func (p *Pool) localV6ExhaustedLocked() bool {
-	if os.Getenv("OPENCODE_WARP_PREFER_UPSTREAMS") == "1" {
-		return true
-	}
-	now := time.Now()
+func (p *Pool) activeV6CooldownsLocked(now time.Time) int {
 	activeCool := 0
 	for k, until := range p.cooldowns {
 		if strings.HasPrefix(k, "v6:") && now.Before(until) {
 			activeCool++
 		}
 	}
-	if len(p.chainedEndpoints) > 0 {
+	return activeCool
+}
+
+func (p *Pool) localV6ExhaustedLocked() bool {
+	if os.Getenv("OPENCODE_WARP_PREFER_UPSTREAMS") == "1" && !UpstreamsDisabled() {
+		return true
+	}
+	activeCool := p.activeV6CooldownsLocked(time.Now())
+	if len(p.chainedEndpoints) > 0 && !UpstreamsDisabled() {
 		return activeCool >= 1
 	}
 	return activeCool >= 2
 }
 
 func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
+	if UpstreamsDisabled() {
+		return endpoint{}, false
+	}
 	n := len(p.chainedEndpoints)
 	if n == 0 {
 		return endpoint{}, false
@@ -794,7 +801,7 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 	p.mu.Lock()
 	var ep endpoint
 	now := time.Now()
-	useChained := len(p.chainedEndpoints) > 0 && p.localV6ExhaustedLocked()
+	useChained := len(p.chainedEndpoints) > 0 && !UpstreamsDisabled() && p.localV6ExhaustedLocked()
 	if useChained {
 		if c, ok := p.pickChainedEndpointLocked(now); ok {
 			ep = c
@@ -1295,7 +1302,7 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	}
 	cand := p.popStandbyLocked(prev)
 	attempts := 2 * len(p.endpoints)
-	if p.localV6ExhaustedLocked() && len(p.chainedEndpoints) > 0 {
+	if (p.localV6ExhaustedLocked() && len(p.chainedEndpoints) > 0 && !UpstreamsDisabled()) || ((len(p.chainedEndpoints) == 0 || UpstreamsDisabled()) && p.activeV6CooldownsLocked(now) >= 16) {
 		attempts = 2
 	}
 	if attempts < 2 {
@@ -1349,14 +1356,19 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 			break
 		}
 	}
+	var extraDrain []*sessionState
 	if !replaced {
 		if len(p.active) < p.maxActive {
 			p.active = append(p.active, cand)
 		} else {
+			evicted := p.active[0]
 			p.active[0] = cand
+			if evicted != nil && evicted != cand && evicted != prev {
+				evicted.draining.Store(true)
+				extraDrain = append(extraDrain, evicted)
+			}
 		}
 	}
-	var extraDrain []*sessionState
 	wasBound := false
 	if key != "" {
 		_, wasBound = p.bindings[key]

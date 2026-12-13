@@ -54,9 +54,21 @@ func UpstreamsFilePath() (string, error) {
 	return filepath.Join(dir, "opencode-warp", defaultUpstreamFile), nil
 }
 
+// UpstreamsDisabled reports whether OPENCODE_WARP_NO_UPSTREAMS=1 is set:
+// chained warp-over-proxy upstreams are fully ignored (env list, curated
+// file, and background re-curation) and only local/direct endpoints are used.
+func UpstreamsDisabled() bool {
+	return strings.TrimSpace(os.Getenv("OPENCODE_WARP_NO_UPSTREAMS")) == "1"
+}
+
 // LoadUpstreamList loads upstream proxy URLs from OPENCODE_WARP_UPSTREAMS and
 // upstreamsFile (if non-empty and present), deduplicated in order.
+// Returns nil when UpstreamsDisabled().
 func LoadUpstreamList(upstreamsFile string) []string {
+	if UpstreamsDisabled() {
+		return nil
+	}
+
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(raw string) {

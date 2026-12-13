@@ -717,10 +717,14 @@ func cmdDoctor(args []string) int {
 	// 5. Upstreams file check.
 	if up, err := warp.UpstreamsFilePath(); err == nil {
 		entries := warp.LoadUpstreamFileOnly(up)
+		detail := fmt.Sprintf("%d entries in %s", len(entries), up)
+		if warp.UpstreamsDisabled() {
+			detail = fmt.Sprintf("disabled via OPENCODE_WARP_NO_UPSTREAMS=1 (%d entries in %s ignored)", len(entries), up)
+		}
 		checks = append(checks, doctorCheck{
 			Name:   "upstreams",
 			Status: "ok",
-			Detail: fmt.Sprintf("%d entries in %s", len(entries), up),
+			Detail: detail,
 		})
 	}
 
@@ -805,6 +809,10 @@ func cmdCheckUpstreams(args []string) int {
 	raw := warp.LoadUpstreamList(path)
 	if *prune {
 		raw = warp.LoadUpstreamFileOnly(path)
+	}
+	if warp.UpstreamsDisabled() && !*prune {
+		fmt.Printf("upstreams disabled via OPENCODE_WARP_NO_UPSTREAMS=1 (unset it to check %s)\n", path)
+		return 0
 	}
 	if len(raw) == 0 {
 		fmt.Printf("no upstreams found (checked OPENCODE_WARP_UPSTREAMS and %s)\n", path)

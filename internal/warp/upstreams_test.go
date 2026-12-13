@@ -12,6 +12,7 @@ import (
 )
 
 func TestLoadAndPruneUpstreamList(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_NO_UPSTREAMS", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "upstreams.txt")
 	content := `
@@ -65,6 +66,7 @@ func TestParseUpstreamTCPDialerSchemes(t *testing.T) {
 }
 
 func TestTieredEscalationAndUpstreamQuarantine(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_NO_UPSTREAMS", "")
 	ff := &fakeFactory{egs: []egressTriple{
 		{v6: "2a09:bac1:1::1", colo: "DEL"},
 		{v6: "2a09:bac5:1::1", colo: "DEL"},
@@ -138,6 +140,7 @@ func TestTieredEscalationAndUpstreamQuarantine(t *testing.T) {
 }
 
 func TestReCurateOncePreservesOnBlipAndClearsOnEmpty(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_NO_UPSTREAMS", "")
 	t.Setenv("OPENCODE_WARP_UPSTREAMS", "")
 	dir := t.TempDir()
 	upPath := filepath.Join(dir, "upstreams.txt")
@@ -184,6 +187,52 @@ func TestReCurateOncePreservesOnBlipAndClearsOnEmpty(t *testing.T) {
 	p.mu.Unlock()
 	if cleared != 0 {
 		t.Fatalf("chainedEndpoints len = %d after empty file, want 0", cleared)
+	}
+}
+
+func TestUpstreamsDisabledClearsAndSkipsChained(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_NO_UPSTREAMS", "1")
+	t.Setenv("OPENCODE_WARP_PREFER_UPSTREAMS", "1")
+	t.Setenv("OPENCODE_WARP_UPSTREAMS", "socks5://127.0.0.1:1080")
+	dir := t.TempDir()
+	upPath := filepath.Join(dir, "upstreams.txt")
+	if err := os.WriteFile(upPath, []byte("socks5://127.0.0.2:1080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !UpstreamsDisabled() {
+		t.Fatal("UpstreamsDisabled() = false, want true for OPENCODE_WARP_NO_UPSTREAMS=1")
+	}
+	if got := LoadUpstreamList(upPath); len(got) != 0 {
+		t.Fatalf("LoadUpstreamList = %v, want empty when disabled", got)
+	}
+
+	p := newPoolWithFactory([]endpoint{{label: "192.0.2.1:443"}}, func(ctx context.Context, ep endpoint) (sessionDialer, error) {
+		return &fakeDialer{}, nil
+	}, func(ctx context.Context, d sessionDialer) (string, string, string) {
+		return "1.2.3.4", "", "DEL"
+	})
+	defer p.Close()
+	p.tlsCfg = &tls.Config{}
+	p.masqueTCPEP = &net.TCPAddr{IP: net.ParseIP("162.159.198.1"), Port: 443}
+	p.upstreamsPath = upPath
+	p.chainedEndpoints = []endpoint{{label: "existing", upstream: "socks5://1.1.1.1:1080", chained: true, colo: "SIN"}}
+
+	p.mu.Lock()
+	if p.localV6ExhaustedLocked() {
+		t.Fatal("localV6ExhaustedLocked() = true with PREFER_UPSTREAMS=1, want false when upstreams disabled")
+	}
+	if _, ok := p.pickChainedEndpointLocked(time.Now()); ok {
+		t.Fatal("pickChainedEndpointLocked returned an endpoint when upstreams disabled")
+	}
+	p.mu.Unlock()
+
+	// Re-curation must clear (not re-verify/re-add) chained endpoints.
+	p.reCurateOnce()
+	p.mu.Lock()
+	n := len(p.chainedEndpoints)
+	p.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("chainedEndpoints len = %d after reCurateOnce with NO_UPSTREAMS=1, want 0", n)
 	}
 }
 

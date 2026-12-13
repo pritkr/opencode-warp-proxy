@@ -43,6 +43,8 @@ opencode-warp stop --service        # clears service.json then stops daemon
 opencode-warp repair                # clears stranded service.json proxy env after a crash
 ```
 
+Set `OPENCODE_WARP_NO_UPSTREAMS=1` to ignore `OPENCODE_WARP_UPSTREAMS` and the curated `upstreams.txt` entirely (local/direct endpoints only, no background re-curation).
+
 ### 3. Optional Quota-Trigger Plugin
 Copy or link `plugin/trigger.js` into OpenCode's plugins directory to automatically ping `/rotate` (debounced) when OpenCode emits a `FreeUsageLimitError` (`429`) session error or retry status.
 
