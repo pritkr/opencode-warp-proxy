@@ -5,7 +5,7 @@ import path from "node:path";
 
 const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|not available in your country|429/i;
 const TRANSIENT_RE = /ECONNRESET|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
-const DEBOUNCE_MS = 800;
+const DEBOUNCE_MS = 250;
 const RESUME_COOLDOWN_MS = 500;
 const MAX_CONSECUTIVE_RESUMES = 8;
 const RECONNECT_MS = 1000;
@@ -191,7 +191,14 @@ async function performRotation(reason, key = "") {
       const res = await triggerRotate(key);
       const body = await res.text().catch(() => "");
       auditLog(`rotate reason=${reason} key=${k} status=${res?.status} body=${body.trim()}`);
-      return res?.ok === true;
+      let rotatedOk = res?.ok === true;
+      if (rotatedOk) {
+        try {
+          const parsed = JSON.parse(body);
+          if (parsed?.debounced && !parsed?.rotated) rotatedOk = false;
+        } catch {}
+      }
+      return rotatedOk;
     } catch (e) {
       auditLog(`rotate_err reason=${reason} key=${k} err=${e?.message || e}`);
       return false;
@@ -208,6 +215,21 @@ export default {
   async setup(ctx) {
     installFetchWrapper();
     if (ctx?.session?.hook) {
+      const MAX_HTTP_429_RETRIES = 3;
+      const rekeyRequestHeaders = (req, realSid) => {
+        try {
+          const hdrs = new Headers(req.headers);
+          const proj = hdrs.get("x-opencode-project");
+          if (proj) hdrs.set("x-opencode-project", deriveProjectId(proj));
+          for (const h of ["x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id"]) {
+            if (hdrs.has(h)) hdrs.set(h, deriveSessionId(realSid || hdrs.get(h)));
+          }
+          return new Request(req, { headers: hdrs });
+        } catch {
+          return req;
+        }
+      };
+
       await ctx.session.hook("http.request", async (event) => {
         if (event?.response || !event?.request || event.request.bodyUsed) return;
         if (typeof ORIG_FETCH !== "function") return;
@@ -229,9 +251,42 @@ export default {
           readHeaderValue(event.request.headers, "x-opencode-project") ||
           "";
         if (!key) return;
-        event.response = await ORIG_FETCH(event.request, {
-          proxy: `http://${encodeURIComponent(key)}:x@${authority}`,
-        });
+        const proxyURL = `http://${encodeURIComponent(key)}:x@${authority}`;
+        let curReq = event.request;
+        for (let attempt = 0; attempt <= MAX_HTTP_429_RETRIES; attempt++) {
+          let backup = null;
+          if (attempt < MAX_HTTP_429_RETRIES && !curReq.bodyUsed) {
+            try {
+              backup = curReq.clone();
+            } catch {}
+          }
+          let res;
+          try {
+            res = await ORIG_FETCH(curReq, { proxy: proxyURL });
+          } catch (err) {
+            const msg = String(err?.message || err || "");
+            if (backup && attempt < MAX_HTTP_429_RETRIES && TRANSIENT_RE.test(msg)) {
+              curReq = rekeyRequestHeaders(backup, key);
+              continue;
+            }
+            throw err;
+          }
+          if (res.status !== 429 || !backup || attempt >= MAX_HTTP_429_RETRIES) {
+            if (attempt > 0 && res.ok) {
+              auditLog(`recovery_ok sid=${key} attempts=${attempt} kind=http_429`);
+            }
+            event.response = res;
+            return;
+          }
+          try {
+            await res.body?.cancel();
+          } catch {}
+          const rotated = await performRotation("http:429", key);
+          if (!rotated) {
+            await new Promise((r) => setTimeout(r, 900));
+          }
+          curReq = rekeyRequestHeaders(backup, key);
+        }
       });
 
       await ctx.session.hook("model.request", (event) => {

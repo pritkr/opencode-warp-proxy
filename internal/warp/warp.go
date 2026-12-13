@@ -1225,7 +1225,7 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string) (
 		if p.v6Cooldown == nil {
 			p.v6Cooldown = make(map[string]time.Time)
 		}
-		p.v6Cooldown[v6Prefix40(prev.info.EgressV6)] = now.Add(5 * time.Minute)
+		p.v6Cooldown[v6Prefix40(prev.info.EgressV6)] = now.Add(30 * time.Minute)
 	}
 	cand := p.popStandbyLocked(prev)
 	p.mu.Unlock()
