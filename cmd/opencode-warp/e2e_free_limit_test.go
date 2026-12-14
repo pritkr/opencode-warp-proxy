@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -11,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -60,15 +64,8 @@ func (p *stubPool) Rotate(ctx context.Context) (warp.SessionInfo, error) {
 	}, nil
 }
 
-// TestFreeLimitOccurrenceTriggersRotateAndRecovers verifies the end-to-end
-// FreeUsageLimitError recovery pipeline:
-//  1. Session 1 upstream returns HTTP 429 FreeUsageLimitError.
-//  2. plugin/trigger.js receives session.error + session.status retry events,
-//     debounces to 1 POST /rotate against the real control server.
-//  3. Control server invokes pool.Rotate, swapping the active session behind
-//     the persistent proxy listener without restarting it.
-//  4. Next request through the same proxy hits Session 2 and returns 200 OK.
-func TestFreeLimitOccurrenceTriggersRotateAndRecovers(t *testing.T) {
+// Provider denials must leave the proxy and session alone. Explicit manual rotation still works.
+func TestFreeLimitStopsRecoveryAndAllowsManualRotation(t *testing.T) {
 	if _, err := exec.LookPath("bun"); err != nil {
 		t.Skip("bun not installed; skipping plugin trigger integration test")
 	}
@@ -115,7 +112,11 @@ func TestFreeLimitOccurrenceTriggersRotateAndRecovers(t *testing.T) {
 	}()
 
 	// Short dir: t.TempDir() path can exceed macOS's 103-byte sun_path limit.
-	ctrlDir, err := os.MkdirTemp("/tmp", "owp-")
+	tmp := "/tmp"
+	if runtime.GOOS == "windows" {
+		tmp = ""
+	}
+	ctrlDir, err := os.MkdirTemp(tmp, "owp-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,21 +165,28 @@ func TestFreeLimitOccurrenceTriggersRotateAndRecovers(t *testing.T) {
 import plugin from ` + jsonQuote(pluginPath) + `;
 const errBody = ` + jsonQuote(string(body1)) + `;
 const events = [
-  { type: "session.error", properties: { error: errBody } },
+  { type: "session.error", properties: { sessionID:"sess-test", error:errBody } },
   { type: "session.status", properties: { status: { type: "retry", message: "429 FreeUsageLimitError" } } },
 ];
-await plugin.setup({ event: { async *subscribe() { for (const e of events) yield e; } } });
+let prompts=0;
+await plugin.setup({ session: { prompt(){ prompts++ } }, event: { async *subscribe() { for (const e of events) yield e; } } });
 await Bun.sleep(250);
-process.exit(0);
+process.exit(prompts || globalThis.__opencodeWarpTrigger.resumeState.get("sess-test")?.stopped !== true ? 1 : 0);
 `
 	cmd := exec.Command("bun", "-e", script)
-	cmd.Env = append(cmd.Environ(), "OPENCODE_WARP_CONTROL="+ctrlAddr)
+	cmd.Env = append(cmd.Environ(), "XDG_DATA_HOME="+t.TempDir(), "OPENCODE_WARP_CONTROL="+ctrlAddr)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("bun plugin execution failed: %v\n%s", err, out)
 	}
 
+	if got := pool.rotations.Load(); got != 0 {
+		t.Fatalf("automatic rotations = %d, want 0", got)
+	}
+	if _, err := control.Rotate(ctrlAddr); err != nil {
+		t.Fatal(err)
+	}
 	if got := pool.rotations.Load(); got != 1 {
-		t.Fatalf("rotations = %d, want 1 (debounced across error+retry)", got)
+		t.Fatalf("rotations = %d, want 1 after manual rotation", got)
 	}
 
 	// 3. Next request through the exact same persistent proxy hits Session 2 -> 200 OK.
@@ -196,4 +204,76 @@ process.exit(0);
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// Exercise Bun's real CONNECT serialization. The stub terminates negotiation
+// locally, so this test never needs an upstream connection or a certificate.
+func TestBunSessionConnectIdentity(t *testing.T) {
+	if _, err := exec.LookPath("bun"); err != nil {
+		t.Skip("bun not installed")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	keys := make(chan string, 16)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			req, err := http.ReadRequest(bufio.NewReader(conn))
+			if err == nil && req.Method == http.MethodConnect {
+				encoded := strings.TrimPrefix(req.Header.Get("Proxy-Authorization"), "Basic ")
+				raw, _ := base64.StdEncoding.DecodeString(encoded)
+				name, _, _ := strings.Cut(string(raw), ":")
+				select {
+				case keys <- name:
+				default:
+				}
+			}
+			_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			_ = conn.Close()
+		}
+	}()
+	pluginPath, err := filepath.Abs(filepath.Join("..", "..", "plugin", "trigger.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `
+import plugin from ` + jsonQuote(pluginPath) + `;
+await plugin.setup({});
+await Promise.all(["x-opencode-session", "x-session-id", "x-session-affinity", "x-opencode-session-id"].map(async (name, i) => {
+  try {
+    await fetch("https://example.invalid/model", {
+      headers: { [name]: "ses_" + i, "x-opencode-project": "shared" },
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch {}
+}));
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bun", "-e", script)
+	cmd.Env = append(cmd.Environ(), "HTTPS_PROXY=http://"+ln.Addr().String(), "NO_PROXY=", "no_proxy=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bun error: %v %s", err, out)
+	}
+	_ = ln.Close()
+	<-done
+	close(keys)
+	seen := map[string]bool{}
+	for k := range keys {
+		seen[k] = true
+	}
+	for _, id := range []string{"ses_0", "ses_1", "ses_2", "ses_3"} {
+		if !seen[id] {
+			t.Fatalf("missing %s in CONNECT identities %v", id, seen)
+		}
+	}
 }

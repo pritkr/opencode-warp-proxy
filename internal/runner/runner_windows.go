@@ -5,6 +5,7 @@ package runner
 import (
 	"context"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -42,6 +43,9 @@ func watchSignals(ctx context.Context, cmd *exec.Cmd, _ bool) func() {
 	// assign window is accepted; failure falls back to process-group-only
 	// teardown (direct child only).
 	job := assignProcessToJob(cmd)
+	if job == 0 {
+		log.Print("opencode-warp: job assignment failed, only direct child cleanup available")
+	}
 
 	done := make(chan struct{})
 	exited := make(chan struct{})
@@ -100,10 +104,10 @@ func assignProcessToJob(cmd *exec.Cmd) windows.Handle {
 	if err != nil {
 		return 0
 	}
-	info := windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
 		LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-	}
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectBasicLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+	}}
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		_ = windows.CloseHandle(job)
 		return 0
 	}

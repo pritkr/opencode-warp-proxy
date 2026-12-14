@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -55,6 +56,7 @@ func newControlFileClient(addr string) (*http.Client, string, string, error) {
 
 // SessionSummary mirrors per-session egress details returned by /status.
 type SessionSummary struct {
+	State       string `json:"state,omitempty"`
 	ID          uint64 `json:"id"`
 	Endpoint    string `json:"endpoint"`
 	Transport   string `json:"transport"`
@@ -67,15 +69,26 @@ type SessionSummary struct {
 
 // Status describes the current state of the proxy daemon.
 type Status struct {
-	Running        bool             `json:"running"`
-	ProxyAddr      string           `json:"proxy_addr,omitempty"`
-	SessionID      string           `json:"session_id,omitempty"`
-	EgressIP       string           `json:"egress_ip,omitempty"`
-	DistinctEgress int              `json:"distinct_egress,omitempty"`
-	Sessions       []SessionSummary `json:"sessions,omitempty"`
-	Rotations      int64            `json:"rotations"`
-	LastRotateAt   time.Time        `json:"last_rotate_at,omitempty"`
-	UptimeSeconds  int64            `json:"uptime_seconds"`
+	ReadyActive        int              `json:"ready_active"`
+	ReadyStandby       int              `json:"ready_standby"`
+	Draining           int              `json:"draining"`
+	Unhealthy          int              `json:"unhealthy"`
+	Connecting         int              `json:"connecting"`
+	PendingDials       int64            `json:"pending_dials"`
+	DialTimeouts       uint64           `json:"dial_timeouts"`
+	LastSuccessfulDial int64            `json:"last_successful_dial,omitempty"`
+	LastRefreshError   string           `json:"last_refresh_error,omitempty"`
+	OldestDrainAge     int64            `json:"oldest_drain_seconds"`
+	Reconnects         uint64           `json:"reconnects"`
+	Running            bool             `json:"running"`
+	ProxyAddr          string           `json:"proxy_addr,omitempty"`
+	SessionID          string           `json:"session_id,omitempty"`
+	EgressIP           string           `json:"egress_ip,omitempty"`
+	DistinctEgress     int              `json:"distinct_egress,omitempty"`
+	Sessions           []SessionSummary `json:"sessions,omitempty"`
+	Rotations          int64            `json:"rotations"`
+	LastRotateAt       time.Time        `json:"last_rotate_at,omitempty"`
+	UptimeSeconds      int64            `json:"uptime_seconds"`
 }
 
 // RotateResponse is returned by POST /rotate.
@@ -101,6 +114,7 @@ type Config struct {
 	OnRotate    func(ctx context.Context) (RotateResponse, error)
 	OnRotateKey func(ctx context.Context, key string) (RotateResponse, error)
 	OnStop      func()
+	OnFailure   func(error)
 }
 
 type controlInfo struct {
@@ -188,11 +202,14 @@ func NewServer(addr string, cfg Config) (*Server, error) {
 	s.http = &http.Server{
 		Handler:           s.authMiddleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
 	}
 
 	go func() {
 		if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			// Listener closed unexpectedly; cleanup handles socket/file removal.
+			if cfg.OnFailure != nil {
+				cfg.OnFailure(err)
+			}
 			_ = s.Close()
 		}
 	}()
@@ -269,9 +286,10 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 
 	var reqBody rotateRequest
 	if r.Body != nil {
-		b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
-		if len(bytes.TrimSpace(b)) > 0 {
-			_ = json.Unmarshal(b, &reqBody)
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		if err != nil || (len(bytes.TrimSpace(b)) > 0 && (json.Unmarshal(b, &reqBody) != nil || strings.TrimSpace(reqBody.Key) == "")) {
+			http.Error(w, "invalid rotation request", http.StatusBadRequest)
+			return
 		}
 	}
 	debounceKey := reqBody.Key
@@ -371,8 +389,12 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 
 // GetStatus queries GET /status on the daemon at addr.
 func GetStatus(addr string) (Status, error) {
+	return GetStatusContext(context.Background(), addr)
+}
+
+func GetStatusContext(ctx context.Context, addr string) (Status, error) {
 	var st Status
-	if err := doJSON(http.MethodGet, addr, "/status", &st); err != nil {
+	if err := doJSONContext(ctx, http.MethodGet, addr, "/status", &st); err != nil {
 		return Status{}, err
 	}
 	return st, nil
@@ -394,6 +416,9 @@ func Stop(addr string) error {
 }
 
 func doJSON(method, addr, path string, out any) error {
+	return doJSONContext(context.Background(), method, addr, path, out)
+}
+func doJSONContext(ctx context.Context, method, addr, path string, out any) error {
 	if addr == "" {
 		var err error
 		addr, err = DefaultAddr()
@@ -411,7 +436,10 @@ func doJSON(method, addr, path string, out any) error {
 	if method == http.MethodPost {
 		body = bytes.NewReader(nil)
 	}
-	req, err := http.NewRequest(method, baseURL+path, body)
+	if path == "/rotate" {
+		client.Timeout = 40 * time.Second
+	}
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, body)
 	if err != nil {
 		return err
 	}

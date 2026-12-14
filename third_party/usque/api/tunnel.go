@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -152,12 +153,6 @@ func NewWaterAdapter(iface *water.Interface) TunnelDevice {
 	return &WaterAdapter{iface: iface}
 }
 
-// pumpShutdownGrace bounds how long the supervisor waits for both forwarding
-// pumps to exit after an error before spawning a fresh pair. A device-side
-// pump may still be parked in a blocking TUN read during this window; the
-// readMu serializes any overlap with the next cycle's device reader.
-const pumpShutdownGrace = 2 * time.Second
-
 // CONNECT-IP context ID 0 is encoded as a one-byte QUIC varint. Reserving this
 // byte before packets lets connect-ip-go send outbound datagrams in place.
 const datagramContextIDHeadroom = 1
@@ -175,6 +170,12 @@ type MaintainTunnelConfig struct {
 	UseHTTP2          bool
 	DialContext       DialContextFunc
 	OnReady           func()
+	OnUnavailable     func()
+	// A zero establishment timeout leaves the attempt governed by ctx.
+	EstablishTimeout time.Duration
+	// CloseDevice, when set, transfers device ownership to the supervisor.
+	// It must unblock ReadPacket so that the single reader can be joined.
+	CloseDevice func()
 	// OnConnect is a path to an executable run after every successful tunnel
 	// connect. It is exec'd directly (no shell, no args) and runs fire-and-forget.
 	OnConnect string
@@ -216,15 +217,52 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// MaintainTunnel continuously connects to the MASQUE server, then starts two
-// forwarding goroutines: one forwarding from the device to the IP connection (and handling
-// any ICMP reply), and the other forwarding from the IP connection to the device.
-// If an error occurs in either loop, the connection is closed and a reconnect is attempted.
-//
-// Parameters:
-//   - ctx: context.Context - The context for the connection.
-//   - cfg: MaintainTunnelConfig - Tunnel maintenance runtime configuration.
+type outboundPacket struct {
+	buf []byte
+	n   int
+}
+
+// One reader owns the device across all generations. Dropping excess packets
+// keeps the netstack's synchronous write notifications from blocking on reconnect.
+func readDevice(ctx context.Context, dev TunnelDevice, pool *NetBuffer, out chan<- outboundPacket) {
+	defer close(out)
+	for {
+		buf := pool.Get()
+		n, err := dev.ReadPacket(buf[datagramContextIDHeadroom:])
+		if err != nil || ctx.Err() != nil {
+			pool.Put(buf)
+			return
+		}
+		select {
+		case out <- outboundPacket{buf, n}:
+		default:
+			pool.Put(buf)
+		}
+	}
+}
+
+// The watchdog covers establishment only. The HTTP/2 request remains alive
+// until the generation ends, even if the initial budget has long expired.
+func attemptContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc, func() bool) {
+	ctx, cancel := context.WithCancel(parent)
+	if timeout <= 0 {
+		return ctx, cancel, func() bool { return ctx.Err() == nil }
+	}
+	timer := time.AfterFunc(timeout, cancel)
+	return ctx, cancel, func() bool { return timer.Stop() && ctx.Err() == nil }
+}
+
+func retryDelay(base time.Duration, failures int) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	delay := min(base<<min(failures, 6), 15*time.Second)
+	return delay - time.Duration(rand.Float64()*float64(delay)/4)
+}
+
+// MaintainTunnel reconnects the network pumps while retaining a single TUN reader.
 func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+	errDeviceClosed := errors.New("tunnel device closed")
 	if cfg.UseHTTP2 {
 		if _, ok := cfg.Endpoint.(*net.TCPAddr); !ok {
 			log.Fatalf("MaintainTunnel: HTTP/2 mode requires a *net.TCPAddr endpoint, got %T", cfg.Endpoint)
@@ -236,6 +274,22 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 	}
 
 	packetBufferPool := NewNetBuffer(cfg.MTU + datagramContextIDHeadroom)
+	packets := make(chan outboundPacket, 32)
+	readerCtx := ctx
+	if cfg.CloseDevice != nil {
+		// Keep consuming netstack notifications until CloseDevice has stopped its writers.
+		readerCtx = context.WithoutCancel(ctx)
+	}
+	go readDevice(readerCtx, cfg.Device, packetBufferPool, packets)
+	if cfg.CloseDevice != nil {
+		defer func() {
+			cfg.CloseDevice()
+			for packet := range packets {
+				packetBufferPool.Put(packet.buf)
+			}
+		}()
+	}
+	failures := 0
 
 	for {
 		if ctx.Err() != nil {
@@ -244,23 +298,20 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 
 		if !cfg.AlwaysReconnect {
 			log.Println("Tunnel idle. Waiting for outbound activity before reconnecting...")
-			buf := packetBufferPool.Get()
-			n, err := cfg.Device.ReadPacket(buf[datagramContextIDHeadroom:])
-			if err != nil {
-				packetBufferPool.Put(buf)
-				log.Printf("Failed to read from TUN device while waiting for activity: %v", err)
-				if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
+			select {
+			case packet, ok := <-packets:
+				if !ok {
 					return
 				}
-				continue
+				packetBufferPool.Put(packet.buf)
+			case <-ctx.Done():
+				return
 			}
-			packetBufferPool.Put(buf)
-			log.Printf("Detected outbound activity (%d bytes). Reconnecting...", n)
 		}
-
 		log.Printf("Establishing MASQUE connection to %s", cfg.Endpoint)
+		generation, stopGeneration, established := attemptContext(ctx, cfg.EstablishTimeout)
 		udpConn, tr, ipConn, rsp, err := ConnectTunnelWithDialer(
-			ctx,
+			generation,
 			cfg.TLSConfig,
 			internal.DefaultQuicConfig(cfg.KeepalivePeriod, cfg.InitialPacketSize),
 			internal.ConnectURI,
@@ -268,8 +319,15 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			cfg.UseHTTP2,
 			cfg.DialContext,
 		)
+
+		if !established() {
+			err = context.DeadlineExceeded
+		}
+		if err == nil && rsp.StatusCode != 200 {
+			err = fmt.Errorf("unexpected CONNECT status %s", rsp.Status)
+		}
 		if err != nil {
-			log.Printf("Failed to connect tunnel: %v", err)
+			stopGeneration()
 			if ipConn != nil {
 				_ = ipConn.Close()
 			}
@@ -279,26 +337,17 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			if udpConn != nil {
 				_ = udpConn.Close()
 			}
-			if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
+			if ctx.Err() != nil {
 				return
 			}
-			continue
-		}
-		if rsp.StatusCode != 200 {
-			log.Printf("Tunnel connection failed: %s", rsp.Status)
-			_ = ipConn.Close()
-			if tr != nil {
-				_ = tr.Close()
-			}
-			if udpConn != nil {
-				_ = udpConn.Close()
-			}
-			if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
+			log.Printf("Failed to connect tunnel: %v", err)
+			if sleepCtx(ctx, retryDelay(cfg.ReconnectDelay, failures)) != nil {
 				return
 			}
+			failures++
 			continue
 		}
-
+		connectedAt := time.Now()
 		log.Println("Connected to MASQUE server")
 		if cfg.OnReady != nil {
 			cfg.OnReady()
@@ -312,35 +361,29 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		}
 
 		errChan := make(chan error, 2)
-		pumpCtx, cancelPumps := context.WithCancel(ctx)
+		pumpCtx, cancelPumps := context.WithCancel(generation)
 		var wg sync.WaitGroup
-		var readMu sync.Mutex
 
 		wg.Add(2)
 
 		go func() {
 			defer wg.Done()
 			for {
-				if pumpCtx.Err() != nil {
+				var packet outboundPacket
+				select {
+				case <-pumpCtx.Done():
+					return
+				case packet = <-packets:
+				}
+				if packet.buf == nil {
+					errChan <- errDeviceClosed
 					return
 				}
-				buf := packetBufferPool.Get()
-				readMu.Lock()
-				n, err := cfg.Device.ReadPacket(buf[datagramContextIDHeadroom:])
-				readMu.Unlock()
-				if err != nil {
-					packetBufferPool.Put(buf)
-					errChan <- fmt.Errorf("failed to read from TUN device: %w", err)
-					return
-				}
-				if pumpCtx.Err() != nil {
-					packetBufferPool.Put(buf)
-					return
-				}
+				buf, n := packet.buf, packet.n
 				icmp, err := ipConn.WritePacketBuffer(buf, datagramContextIDHeadroom, n)
 				if err != nil {
 					packetBufferPool.Put(buf)
-					if errors.As(err, new(*connectip.CloseError)) {
+					if cfg.UseHTTP2 || errors.As(err, new(*connectip.CloseError)) {
 						errChan <- fmt.Errorf("connection closed while writing to IP connection: %w", err)
 						return
 					}
@@ -365,6 +408,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			defer wg.Done()
 			for {
 				packet, err := ipConn.ReadPacketZeroCopy(true)
+				if pumpCtx.Err() != nil {
+					return
+				}
 				if err != nil {
 					if cfg.UseHTTP2 {
 						errChan <- fmt.Errorf("connection closed while reading from IP connection: %w", err)
@@ -384,12 +430,19 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			}
 		}()
 
-		stopClose := context.AfterFunc(pumpCtx, func() {
-			_ = ipConn.Close()
-		})
-		err = <-errChan
-		stopClose()
-		log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
+		select {
+		case err = <-errChan:
+		case <-ctx.Done():
+		}
+		if cfg.OnUnavailable != nil {
+			cfg.OnUnavailable()
+		}
+		cancelPumps()
+		stopGeneration()
+		_ = ipConn.Close()
+		if ctx.Err() == nil {
+			log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
+		}
 
 		if cfg.OnDisconnect != "" {
 			env := cloneHookEnv(cfg.HookEnv)
@@ -398,28 +451,22 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			RunHook(cfg.OnDisconnect, env)
 		}
 
-		cancelPumps()
-		_ = ipConn.Close()
-
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(pumpShutdownGrace):
-			log.Printf("Pump shutdown grace of %s expired; a stale TUN reader may still be parked (readMu will serialize next cycle)", pumpShutdownGrace)
-		}
-
+		wg.Wait()
 		if tr != nil {
 			_ = tr.Close()
 		}
 		if udpConn != nil {
 			_ = udpConn.Close()
 		}
-		if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
+		if ctx.Err() != nil || errors.Is(err, errDeviceClosed) {
 			return
 		}
+		if time.Since(connectedAt) >= 60*time.Second {
+			failures = 0
+		}
+		if sleepCtx(ctx, retryDelay(cfg.ReconnectDelay, failures)) != nil {
+			return
+		}
+		failures++
 	}
 }

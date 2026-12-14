@@ -1,0 +1,119 @@
+import { afterAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+
+const dir = mkdtempSync(join(tmpdir(), "warp-plugin-"));
+const original = { fetch, setTimeout, clearTimeout };
+const env = { ...process.env };
+process.env.HTTPS_PROXY = "http://127.0.0.1:8118";
+process.env.XDG_DATA_HOME = process.env.TMPDIR = process.env.TMP = process.env.TEMP = dir;
+globalThis.fetch = async (_, init) => init;
+const { default: plugin } = await import("./trigger.js");
+const timers = new Map();
+const prompts = [];
+let emit, retry;
+await plugin.setup({
+  session: {
+    prompt: ({ sessionID }) => prompts.push(sessionID),
+    hook: (_, handler) => { retry = handler; },
+  },
+  event: {
+    subscribe: () => ({
+      [Symbol.asyncIterator]() { return this; },
+      next: () => new Promise(resolve => { emit = ev => resolve({ value: ev, done: false }); }),
+    }),
+  },
+});
+globalThis.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+globalThis.clearTimeout = fn => timers.delete(fn);
+
+afterAll(() => {
+  Object.assign(globalThis, original);
+  for (const key of ["HTTPS_PROXY", "XDG_DATA_HOME", "TMPDIR", "TMP", "TEMP"]) {
+    if (env[key] === undefined) delete process.env[key];
+    else process.env[key] = env[key];
+  }
+  rmSync(dir, { force: true, recursive: true });
+});
+
+async function event(sessionID, type = "session.error", error = "ECONNRESET", executionID) {
+  emit({ type, data: { sessionID, executionID, error } });
+  await Promise.resolve();
+}
+
+async function flush() {
+  for (const fn of [...timers.keys()]) {
+    timers.delete(fn);
+    await fn();
+  }
+}
+
+test("proxy uses each session header while leaving project identity unchanged", async () => {
+  const url = "https://example.com/api";
+  for (const name of ["X-OpenCode-Session", "X-OpenCode-Session-ID", "X-Session-Affinity", "X-Session-ID"]) {
+    const raw = { [name]: "ses_A", "x-opencode-project": "original" };
+    for (const headers of [raw, new Headers(raw), Object.entries(raw)]) {
+      const init = await fetch(url, { headers });
+      expect(init.proxy).toBe("http://ses_A:x@127.0.0.1:8118");
+      expect(new Headers(init.headers).get("x-opencode-project")).toBe("original");
+    }
+    const req = new Request(url, { headers: raw });
+    expect((await fetch(req)).proxy).toContain("ses_A:");
+    expect((await fetch(req, { proxy: "custom" })).proxy).toBe("custom");
+  }
+  expect((await fetch(url, { headers: { "x-opencode-project": "project" } })).proxy).toBeUndefined();
+});
+
+test("provider restrictions cancel pending retries and never inject prompts", async () => {
+  for (const err of ["FreeUsageLimitError", "Free usage limit reached", { statusCode: 429 }, { "Retry-After": 120 }]) {
+    const sid = "limit" + JSON.stringify(err);
+    await event(sid);
+    await event(sid, "session.execution.failed", err);
+    await event(sid);
+  }
+  await event("hook");
+  retry({ sessionID: "hook", error: "Too Many Requests" });
+  expect(timers.size).toBe(0);
+  expect(prompts.length).toBe(0);
+});
+
+test("interrupt, successful completion and stale errors cancel or skip recovery", async () => {
+  await event("interrupt");
+  await event("interrupt", "session.execution.interrupted");
+  await event("success");
+  await event("success", "session.execution.succeeded");
+  await event("stale", "session.execution.started", "", "new");
+  await event("stale", "session.error", "ECONNRESET", "old");
+  expect(timers.size).toBe(0);
+});
+
+test("100 parallel sessions schedule one prompt each across duplicate failures and idle", async () => {
+  for (let i = 0; i < 100; i++) {
+    await event("parallel" + i);
+    await event("parallel" + i, "session.execution.failed");
+    await event("parallel" + i, "session.idle");
+  }
+  expect(timers.size).toBe(100);
+  await flush();
+  expect(prompts.length).toBe(100);
+  expect(new Set(prompts).size).toBe(100);
+});
+
+test("retry budget survives continuation starts and idle events", async () => {
+  const now = Date.now;
+  let clock = now();
+  Date.now = () => clock;
+  try {
+    for (let i = 0; i < 8; i++) {
+      clock += 10_000;
+      if (i <= 3) await event("budget", "session.execution.started", "", "turn" + i);
+      await event("budget");
+      await event("budget", "session.idle");
+      await flush();
+    }
+    expect(prompts.filter(s => s === "budget").length).toBe(3);
+  } finally {
+    Date.now = now;
+  }
+});

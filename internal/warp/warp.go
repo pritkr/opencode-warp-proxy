@@ -39,6 +39,9 @@ var errClosed = errors.New("warp pool closed")
 
 // SessionInfo is a snapshot of one pooled session.
 type SessionInfo struct {
+	State       string
+	Reconnects  uint64
+	DrainAge    int64
 	ID          uint64    `json:"id"`
 	Endpoint    string    `json:"endpoint"`
 	Transport   string    `json:"transport"`
@@ -73,16 +76,24 @@ type sessionFactory func(ctx context.Context, ep endpoint) (sessionDialer, error
 type probeFunc func(ctx context.Context, d sessionDialer) (v4, v6, colo string)
 
 type sessionState struct {
-	info     SessionInfo
-	upstream string
-	epColo   string
-	dialer   sessionDialer
-	refs     atomic.Int64
-	lastUsed atomic.Int64
-	draining atomic.Bool
-	done     atomic.Bool
-	connMu   sync.Mutex
-	conns    map[*trackedConn]struct{}
+	info       SessionInfo
+	upstream   string
+	epColo     string
+	dialer     sessionDialer
+	refs       atomic.Int64
+	lastUsed   atomic.Int64
+	draining   atomic.Bool
+	drainingAt atomic.Int64
+	validating atomic.Bool
+	done       atomic.Bool
+	connMu     sync.Mutex
+	conns      map[*trackedConn]struct{}
+}
+
+// retire prevents new registrations. The final lease owns normal cleanup.
+func (s *sessionState) retire() {
+	s.drainingAt.CompareAndSwap(0, time.Now().UnixNano())
+	s.draining.Store(true)
 }
 
 type trackedConn struct {
@@ -138,6 +149,17 @@ func (s *sessionState) untrackConn(c *trackedConn) {
 	s.connMu.Unlock()
 }
 
+func (s *sessionState) hasKey(key string) bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	for c := range s.conns {
+		if c.key == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *sessionState) closeConns() {
 	s.closeConnsForKey("")
 }
@@ -179,15 +201,22 @@ type bindingEntry struct {
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
 type rotateFlight struct {
-	done chan struct{}
-	sess *sessionState
-	info SessionInfo
-	err  error
+	done      chan struct{}
+	waiters   int
+	cancel    context.CancelFunc
+	debounced bool
+	info      SessionInfo
+	err       error
 }
 
 type Pool struct {
+	pendingDials     atomic.Int64
+	lastSuccess      atomic.Int64
+	dialTimeouts     atomic.Uint64
+	refreshError     string
 	mu               sync.Mutex
 	createSem        chan struct{}
+	coldCreate       chan struct{}
 	sessions         []*sessionState
 	active           []*sessionState
 	standby          []*sessionState
@@ -309,7 +338,7 @@ func NewPool(ctx context.Context, configPath string) (*Pool, error) {
 	}
 	wrapAutoRefreshClientCert(tlsCfg, idn, cert)
 	eps := buildEndpoints(idn.cfg)
-	if os.Getenv("OPENCODE_WARP_ALLOW_DIRECT") == "1" || len(eps) == 0 {
+	if os.Getenv("OPENCODE_WARP_ALLOW_DIRECT") == "1" {
 		eps = append(eps, endpoint{direct: true, label: "direct", transport: "direct"})
 	}
 	if len(eps) == 0 {
@@ -483,6 +512,8 @@ func (p *Pool) reCurateLoop() {
 	}
 }
 
+func (p *Pool) setRefreshError(msg string) { p.mu.Lock(); p.refreshError = msg; p.mu.Unlock() }
+
 func (p *Pool) reCurateOnce() {
 	if p.tlsCfg == nil || p.masqueTCPEP == nil {
 		return
@@ -506,7 +537,12 @@ func (p *Pool) reCurateOnce() {
 		}
 	}
 
-	raw := LoadUpstreamList(p.upstreamsPath)
+	raw, fileOnly, snapshot, readErr := loadUpstreamSnapshot(p.upstreamsPath)
+	if readErr != nil {
+		p.setRefreshError(readErr.Error())
+		return
+	}
+	p.setRefreshError("")
 	if len(raw) == 0 {
 		p.mu.Lock()
 		if !p.closed {
@@ -536,7 +572,7 @@ func (p *Pool) reCurateOnce() {
 		return
 	}
 	if len(verified) == 0 {
-		// Keep existing chainedEndpoints on transient network blips.
+		p.setRefreshError("no upstream passed validation")
 		return
 	}
 
@@ -578,7 +614,7 @@ func (p *Pool) reCurateOnce() {
 	p.triggerWake()
 
 	if !partial && os.Getenv("OPENCODE_WARP_AUTO_PRUNE") == "1" && p.upstreamsPath != "" {
-		if fileOnly := LoadUpstreamFileOnly(p.upstreamsPath); len(fileOnly) > 0 {
+		if len(fileOnly) > 0 {
 			fileSet := make(map[string]struct{}, len(fileOnly))
 			for _, u := range fileOnly {
 				fileSet[u] = struct{}{}
@@ -589,7 +625,11 @@ func (p *Pool) reCurateOnce() {
 					fileVerified = append(fileVerified, v)
 				}
 			}
-			if len(fileVerified) > 0 && PruneUpstreamsFile(p.upstreamsPath, fileVerified) == nil {
+			if len(fileVerified) > 0 {
+				if err := pruneUnchanged(p.upstreamsPath, snapshot, fileVerified); err != nil {
+					p.setRefreshError(err.Error())
+					return
+				}
 				if st, err := os.Stat(p.upstreamsPath); err == nil {
 					p.lastUpstreamsMod = st.ModTime()
 				}
@@ -606,20 +646,20 @@ func newPoolWithFactory(eps []endpoint, factory sessionFactory, probe probeFunc)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Pool{
-		endpoints:     eps,
-		factory:       factory,
-		probe:         probe,
-		minActive:     minA,
-		maxActive:     maxA,
-		standbyTarget: standby,
+		endpoints:       eps,
+		factory:         factory,
+		probe:           probe,
+		minActive:       minA,
+		maxActive:       maxA,
+		standbyTarget:   standby,
 		bindings:        make(map[string]bindingEntry),
 		replacedBy:      make(map[uint64]*sessionState),
 		inflightRotates: make(map[uint64]*rotateFlight),
 		stopCh:          make(chan struct{}),
 		wakeCh:          make(chan struct{}, 1),
 		createSem:       make(chan struct{}, 4),
-		ctx:           ctx,
-		cancel:        cancel,
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 }
 
@@ -694,13 +734,18 @@ func (p *Pool) triggerWake() {
 	}
 }
 
+func wakeDetected(last, now time.Time) bool {
+	const threshold = 90 * time.Second
+	return now.Sub(last) > threshold || now.Round(0).Sub(last.Round(0)) > threshold
+}
+
 func (p *Pool) maintenanceLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	lastTick := time.Now()
 	for {
 		now := time.Now()
-		if now.Sub(lastTick) > 90*time.Second {
+		if wakeDetected(lastTick, now) {
 			p.handleWake()
 		}
 		lastTick = now
@@ -721,17 +766,21 @@ func (p *Pool) handleWake() {
 	p.mu.Lock()
 	if !p.closed {
 		for _, sb := range p.standby {
-			sb.draining.Store(true)
+			sb.retire()
 			toClose = append(toClose, sb)
 		}
 		p.standby = nil
 		var kept []*sessionState
 		for _, s := range p.active {
 			if s.refs.Load() == 0 {
-				s.draining.Store(true)
+				s.retire()
 				toClose = append(toClose, s)
 			} else {
 				kept = append(kept, s)
+				if p.bgEnabled && s.validating.CompareAndSwap(false, true) {
+					s.refs.Add(1)
+					go p.validateAfterWake(s)
+				}
 			}
 		}
 		p.active = kept
@@ -747,6 +796,28 @@ func (p *Pool) handleWake() {
 	}
 }
 
+func (p *Pool) validateAfterWake(s *sessionState) {
+	defer s.release(p)
+	defer s.validating.Store(false)
+	ctx, cancel := context.WithTimeout(p.poolCtx(), 8*time.Second)
+	defer cancel()
+	v4, v6, _ := p.probe(ctx, s.dialer)
+	if v4 != "" || v6 != "" || p.poolCtx().Err() != nil {
+		return
+	}
+	// A failed validation makes the route suspect. Drain existing streams normally.
+	p.mu.Lock()
+	for i, a := range p.active {
+		if a == s {
+			s.retire()
+			p.active = append(p.active[:i], p.active[i+1:]...)
+			break
+		}
+	}
+	p.mu.Unlock()
+	p.triggerWake()
+}
+
 func (p *Pool) maintainOnce() {
 	p.mu.Lock()
 	if p.closed {
@@ -757,7 +828,7 @@ func (p *Pool) maintainOnce() {
 	// evict unhealthy or dropped-upstream active slots, and sweep stale,
 	// cooled-down, or superseded standby slots.
 	var toDrain []*sessionState
-	var toRemoveNoClose []*sessionState
+	var failed []*sessionState
 	now := time.Now()
 
 	var chainedSet map[string]struct{}
@@ -772,11 +843,15 @@ func (p *Pool) maintainOnce() {
 		var kept []*sessionState
 		for _, s := range p.active {
 			if !usable(s) {
-				s.draining.Store(true)
+				if rc, ok := s.dialer.(interface{ Reconnecting() bool }); ok && rc.Reconnecting() && s.refs.Load() > 0 && !s.draining.Load() {
+					kept = append(kept, s)
+					continue
+				}
+				s.retire()
 				if s.refs.Load() == 0 {
 					toDrain = append(toDrain, s)
 				} else {
-					toRemoveNoClose = append(toRemoveNoClose, s)
+					failed = append(failed, s)
 				}
 				continue
 			}
@@ -786,7 +861,7 @@ func (p *Pool) maintainOnce() {
 				droppedUpstream = !ok
 			}
 			if droppedUpstream && s.refs.Load() == 0 {
-				s.draining.Store(true)
+				s.retire()
 				toDrain = append(toDrain, s)
 				continue
 			}
@@ -807,7 +882,7 @@ func (p *Pool) maintainOnce() {
 		if len(toDrain) > 0 || len(kept) != len(p.active) {
 			p.active = kept
 			for _, d := range toDrain {
-				d.draining.Store(true)
+				d.retire()
 			}
 		}
 	}
@@ -829,7 +904,7 @@ func (p *Pool) maintainOnce() {
 				droppedUpstream = !ok
 			}
 			if !usable(sb) || stale || p.isSessionCooledLocked(sb, now) || superseded || droppedUpstream {
-				sb.draining.Store(true)
+				sb.retire()
 				toCloseStandby = append(toCloseStandby, sb)
 				continue
 			}
@@ -843,7 +918,7 @@ func (p *Pool) maintainOnce() {
 		for i, s := range p.active {
 			if s.refs.Load() == 0 && !s.info.CreatedAt.IsZero() && now.Sub(s.info.CreatedAt) > 30*time.Minute && now.Sub(time.Unix(0, s.lastUsed.Load())) > 10*time.Minute {
 				if sb := p.popStandbyLocked(s); sb != nil {
-					s.draining.Store(true)
+					s.retire()
 					p.active[i] = sb
 					toDrain = append(toDrain, s)
 					break
@@ -851,11 +926,14 @@ func (p *Pool) maintainOnce() {
 			}
 		}
 	}
-	_ = toRemoveNoClose
+
 	needActive := len(p.active) < p.minActive
 	needStandby := len(p.standby) < p.standbyTarget && p.maxActive > 1
 	p.mu.Unlock()
 
+	for _, s := range failed {
+		s.closeConns()
+	}
 	for _, d := range toDrain {
 		d.closeConns()
 		p.closeSession(d)
@@ -1344,6 +1422,10 @@ func (p *Pool) setBindingLocked(key string, s *sessionState, now time.Time) {
 // acquireSessionFor selects the sticky slot for key (or least-loaded active
 // slot), validates it, and reserves a reference in one critical section.
 func (p *Pool) acquireSessionFor(ctx context.Context, key string) (*sessionState, error) {
+retry:
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1370,6 +1452,12 @@ func (p *Pool) acquireSessionFor(ctx context.Context, key string) (*sessionState
 		p.mu.Unlock()
 		return chosen, nil
 	}
+	if len(p.active) >= p.maxActive {
+		// Every active route is unavailable. Let maintenance reclaim its capacity.
+		p.mu.Unlock()
+		p.triggerWake()
+		return nil, fmt.Errorf("no ready sessions")
+	}
 	if sb := p.popStandbyLocked(nil); sb != nil {
 		p.active = append(p.active, sb)
 		if key != "" {
@@ -1381,6 +1469,21 @@ func (p *Pool) acquireSessionFor(ctx context.Context, key string) (*sessionState
 		p.mu.Unlock()
 		return sb, nil
 	}
+	// One cold bootstrap per pool. Other callers reselect their sticky route
+	// after publication, without consuming any construction permits.
+	if ready := p.coldCreate; ready != nil {
+		p.mu.Unlock()
+		select {
+		case <-ready:
+			goto retry
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.poolCtx().Done():
+			return nil, errClosed
+		}
+	}
+	p.coldCreate = make(chan struct{})
+	defer func() { p.mu.Lock(); close(p.coldCreate); p.coldCreate = nil; p.mu.Unlock() }()
 	p.mu.Unlock()
 
 	if err := p.lockCreate(ctx); err != nil {
@@ -1418,6 +1521,31 @@ func (p *Pool) acquireSessionFor(ctx context.Context, key string) (*sessionState
 		return nil, errClosed
 	}
 	now = time.Now()
+	// Maintenance may have replenished the pool while the probe ran.
+	cur := p.pickLeastLoadedLocked()
+	if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
+		cur = b.sess
+	}
+	if cur != nil || len(p.active) >= p.maxActive || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			cur = nil
+		}
+		if cur != nil {
+			p.setBindingLocked(key, cur, now)
+			cur.refs.Add(1)
+			cur.lastUsed.Store(now.UnixNano())
+		}
+		p.mu.Unlock()
+		p.unlockCreate()
+		p.closeSession(sess)
+		if cur != nil {
+			return cur, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errClosed
+	}
 	p.active = append(p.active, sess)
 	if key != "" {
 		p.setBindingLocked(key, sess, now)
@@ -1481,7 +1609,16 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 			}
 		})
 	}
-	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dial := func(ctx context.Context, network, addr string) (out net.Conn, dialErr error) {
+		p.pendingDials.Add(1)
+		defer func() {
+			p.pendingDials.Add(-1)
+			if dialErr == nil {
+				p.lastSuccess.Store(time.Now().Unix())
+			} else if errors.Is(dialErr, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
+				p.dialTimeouts.Add(1)
+			}
+		}()
 		switch network {
 		case "", "tcp", "tcp4", "tcp6":
 		default:
@@ -1597,6 +1734,26 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 	now := time.Now()
 	var target *sessionState
 	if key != "" {
+		// A late notification can refer to a still-open connection on a retired
+		// generation. Never invalidate its healthy replacement on ambiguous evidence.
+		if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
+			var stale []*sessionState
+			for _, s := range p.sessions {
+				if s.draining.Load() && s.hasKey(key) {
+					stale = append(stale, s)
+				}
+			}
+			if len(stale) > 0 {
+				info := b.sess.info
+				info.Active = true
+				info.ActiveConns = b.sess.refs.Load()
+				p.mu.Unlock()
+				for _, s := range stale {
+					s.closeConnsForKey(key)
+				}
+				return info, true, nil
+			}
+		}
 		if b, ok := p.bindings[key]; ok && b.sess != nil {
 			if !p.isActiveLocked(b.sess) {
 				repl := p.replacedBy[b.sess.info.ID]
@@ -1604,7 +1761,7 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 					repl = p.replacedBy[repl.info.ID]
 				}
 				if p.isActiveLocked(repl) {
-					if !p.isV6CooledDownLocked(repl.info.EgressV6) && now.Sub(repl.info.CreatedAt) < 5*time.Second {
+					if !p.isSessionCooledLocked(repl, now) {
 						chosen := repl
 						if p.countBindingsLocked(repl) >= 2 && len(p.active) > 1 {
 							if alt := p.pickLeastBoundActiveLocked(b.sess, now); alt != nil {
@@ -1618,7 +1775,8 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 						p.mu.Unlock()
 						return info, true, nil
 					}
-					target = repl
+					p.mu.Unlock()
+					return SessionInfo{}, false, errClosed
 				}
 			} else {
 				if !quotaHit && p.isActiveLocked(b.sess) && now.Sub(b.sess.info.CreatedAt) < 3*time.Second {
@@ -1631,6 +1789,10 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 				target = b.sess
 			}
 		}
+	}
+	if target == nil && key != "" {
+		p.mu.Unlock()
+		return SessionInfo{}, false, fmt.Errorf("no active binding for session")
 	}
 	if target == nil && len(p.active) > 0 {
 		// Unkeyed client (no Proxy-Authorization) or unbound key: prefer
@@ -1656,10 +1818,13 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 }
 
 func (p *Pool) popStandbyLocked(prev *sessionState) *sessionState {
+	now := time.Now()
 	kept := p.standby[:0]
 	var chosen *sessionState
 	for _, sb := range p.standby {
-		if !usable(sb) {
+		if !usable(sb) || p.isSessionCooledLocked(sb, now) {
+			kept = append(kept, sb)
+			p.triggerWake()
 			continue
 		}
 		if chosen == nil {
@@ -1677,96 +1842,82 @@ func (p *Pool) popStandbyLocked(prev *sessionState) *sessionState {
 		}
 		kept = append(kept, sb)
 	}
+	clear(p.standby[len(kept):])
 	p.standby = kept
 	return chosen
 }
 
 func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool) (retInfo SessionInfo, retDebounced bool, retErr error) {
-	enteredAt := time.Now()
+	if err := ctx.Err(); err != nil {
+		return SessionInfo{}, false, err
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return SessionInfo{}, false, errClosed
 	}
-	if prev != nil && !p.isActiveLocked(prev) {
-		repl := p.replacedBy[prev.info.ID]
-		for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
-			repl = p.replacedBy[repl.info.ID]
-		}
-		if p.isActiveLocked(repl) {
-			if !p.isV6CooledDownLocked(repl.info.EgressV6) && repl.info.CreatedAt.After(enteredAt.Add(-5*time.Second)) {
-				if key != "" {
-					p.setBindingLocked(key, repl, time.Now())
-				}
-				info := repl.info
-				info.Active = true
-				info.ActiveConns = repl.refs.Load()
-				p.mu.Unlock()
-				return info, true, nil
-			}
-			prev = repl
-		} else {
-			prev = nil
-		}
-	}
-	var flight *rotateFlight
-	var flightKey uint64
+	var id uint64
 	if prev != nil {
-		flightKey = prev.info.ID
-		if existing := p.inflightRotates[flightKey]; existing != nil {
-			p.mu.Unlock()
-			select {
-			case <-existing.done:
-			case <-ctx.Done():
-				return SessionInfo{}, false, ctx.Err()
-			}
-			if existing.err != nil {
-				return SessionInfo{}, false, existing.err
-			}
-			p.mu.Lock()
-			info := existing.info
-			info.Active = true
-			if existing.sess != nil {
-				chosen := existing.sess
-				nowWait := time.Now()
-				if key != "" && p.isActiveLocked(existing.sess) {
-					if p.countBindingsLocked(existing.sess) >= 2 && len(p.active) > 1 {
-						if alt := p.pickLeastBoundActiveLocked(prev, nowWait); alt != nil {
-							chosen = alt
-						}
-					}
-					p.setBindingLocked(key, chosen, nowWait)
-				}
-				info = chosen.info
-				info.Active = true
-				info.ActiveConns = chosen.refs.Load()
-			}
-			p.mu.Unlock()
-			return info, true, nil
-		}
+		id = prev.info.ID
+	}
+	f := p.inflightRotates[id]
+	joined := f != nil
+	if !joined {
+		work, cancel := context.WithTimeout(p.poolCtx(), 35*time.Second)
+		f = &rotateFlight{done: make(chan struct{}), cancel: cancel}
 		if p.inflightRotates == nil {
 			p.inflightRotates = make(map[uint64]*rotateFlight)
 		}
-		flight = &rotateFlight{done: make(chan struct{})}
-		p.inflightRotates[flightKey] = flight
-	}
-	p.mu.Unlock()
-
-	var rotatedSess *sessionState
-	if flight != nil {
-		defer func() {
-			flight.sess = rotatedSess
-			flight.info = retInfo
-			flight.err = retErr
-			p.mu.Lock()
-			if p.inflightRotates[flightKey] == flight {
-				delete(p.inflightRotates, flightKey)
-			}
-			p.mu.Unlock()
-			close(flight.done)
+		p.inflightRotates[id] = f
+		go func() {
+			defer cancel()
+			defer func() {
+				if v := recover(); v != nil {
+					f.err = fmt.Errorf("rotate: %v", v)
+				}
+				p.mu.Lock()
+				if p.inflightRotates[id] == f {
+					delete(p.inflightRotates, id)
+				}
+				close(f.done)
+				p.mu.Unlock()
+			}()
+			f.info, f.debounced, f.err = p.replaceSlot(work, prev, key, quotaHit)
 		}()
 	}
+	f.waiters++
+	p.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		p.mu.Lock()
+		f.waiters--
+		if f.waiters == 0 && p.inflightRotates[id] == f {
+			delete(p.inflightRotates, id)
+			f.cancel()
+		}
+		p.mu.Unlock()
+		return SessionInfo{}, false, ctx.Err()
+	case <-f.done:
+		if f.err != nil {
+			return SessionInfo{}, false, f.err
+		}
+		if joined && key != "" && prev != nil {
+			prev.closeConnsForKey(key)
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
+				info := b.sess.info
+				info.Active = true
+				info.ActiveConns = b.sess.refs.Load()
+				return info, true, nil
+			}
+			return SessionInfo{}, false, errClosed
+		}
+		return f.info, joined || f.debounced, nil
+	}
+}
 
+func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool) (SessionInfo, bool, error) {
 	if err := p.lockCreate(ctx); err != nil {
 		return SessionInfo{}, false, err
 	}
@@ -1777,28 +1928,21 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 		p.mu.Unlock()
 		return SessionInfo{}, false, errClosed
 	}
-	// Re-check after acquiring createSem: another caller may have just rotated prev.
+	// A concurrent replacement or maintenance pass can retire this
+	// generation while we wait. Never chase a stale error onto a new slot.
 	if prev != nil && !p.isActiveLocked(prev) {
+		defer p.mu.Unlock()
 		repl := p.replacedBy[prev.info.ID]
-		for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
-			repl = p.replacedBy[repl.info.ID]
+		if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
+			repl = b.sess
 		}
-		if p.isActiveLocked(repl) {
-			if !p.isV6CooledDownLocked(repl.info.EgressV6) && repl.info.CreatedAt.After(enteredAt) {
-				if key != "" {
-					p.setBindingLocked(key, repl, time.Now())
-				}
-				info := repl.info
-				info.Active = true
-				info.ActiveConns = repl.refs.Load()
-				p.mu.Unlock()
-				rotatedSess = repl
-				return info, true, nil
-			}
-			prev = repl
-		} else {
-			prev = nil
+		if !p.isActiveLocked(repl) {
+			return SessionInfo{}, false, errClosed
 		}
+		info := repl.info
+		info.Active = true
+		info.ActiveConns = repl.refs.Load()
+		return info, true, nil
 	}
 	now := time.Now()
 	if prev != nil && prev.upstream != "" {
@@ -1888,6 +2032,14 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 		p.closeSession(cand)
 		return SessionInfo{}, false, errClosed
 	}
+	if ctx.Err() != nil || (prev != nil && !p.isActiveLocked(prev)) || !usable(cand) {
+		p.mu.Unlock()
+		p.closeSession(cand)
+		if ctx.Err() != nil {
+			return SessionInfo{}, false, ctx.Err()
+		}
+		return SessionInfo{}, false, errClosed
+	}
 	replaced := false
 	for i, s := range p.active {
 		if s == prev {
@@ -1904,25 +2056,8 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 			evicted := p.active[0]
 			p.active[0] = cand
 			if evicted != nil && evicted != cand && evicted != prev {
-				evicted.draining.Store(true)
+				evicted.retire()
 				extraDrain = append(extraDrain, evicted)
-			}
-		}
-	}
-	wasBound := false
-	if key != "" {
-		_, wasBound = p.bindings[key]
-	}
-	if cand.upstream != "" || (prev != nil && prev.upstream == "" && !wasBound) {
-		// Once escalated to warp-over-proxy (or on unkeyed DEL rotation),
-		// drain all local DEL/direct slots from p.active so Bun's HTTP/2 pool
-		// cannot land back on an exhausted local IP.
-		for i := len(p.active) - 1; i >= 0; i-- {
-			s := p.active[i]
-			if s != cand && s != prev && s.upstream == "" && (cand.upstream != "" || s.refs.Load() > 0) {
-				s.draining.Store(true)
-				p.active = append(p.active[:i], p.active[i+1:]...)
-				extraDrain = append(extraDrain, s)
 			}
 		}
 	}
@@ -1967,7 +2102,7 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	}
 	closeOld := false
 	if prev != nil && prev != cand {
-		prev.draining.Store(true)
+		prev.retire()
 		closeOld = prev.refs.Load() == 0
 	}
 	// Elastic scale-up on rate-limit rotation if below maxActive.
@@ -1982,10 +2117,11 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	if prev != nil && prev != cand {
 		// Sever existing keep-alive tunnels ONLY for the rotating key on the
 		// retired slot so sibling sessions finish their in-flight streams cleanly.
-		prev.closeConnsForKey(key)
+		if quotaHit || key != "" {
+			prev.closeConnsForKey(key)
+		}
 	}
 	for _, s := range extraDrain {
-		s.closeConns()
 		if s.refs.Load() == 0 {
 			p.closeSession(s)
 		}
@@ -1993,11 +2129,25 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	if closeOld {
 		p.closeSession(prev)
 	}
-	rotatedSess = cand
+
 	info := cand.info
 	info.Active = true
 	info.ActiveConns = cand.refs.Load()
 	return info, false, nil
+}
+
+type Metrics struct {
+	PendingDials int64
+	DialTimeouts uint64
+	LastSuccess  int64
+	RefreshError string
+	Connecting   int
+}
+
+func (p *Pool) Metrics() Metrics {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return Metrics{PendingDials: p.pendingDials.Load(), DialTimeouts: p.dialTimeouts.Load(), LastSuccess: p.lastSuccess.Load(), RefreshError: p.refreshError, Connecting: len(p.createSem)}
 }
 
 // Status snapshots all live (not yet closed) sessions, oldest first.
@@ -2006,6 +2156,10 @@ func (p *Pool) Status() []SessionInfo {
 	activeSet := make(map[*sessionState]struct{}, len(p.active))
 	for _, a := range p.active {
 		activeSet[a] = struct{}{}
+	}
+	standby := make(map[*sessionState]bool, len(p.standby))
+	for _, s := range p.standby {
+		standby[s] = true
 	}
 	states := append([]*sessionState(nil), p.sessions...)
 	p.mu.Unlock()
@@ -2018,7 +2172,25 @@ func (p *Pool) Status() []SessionInfo {
 		}
 		info := s.info
 		_, isAct := activeSet[s]
-		info.Active = isAct && !s.draining.Load()
+		info.Active = isAct && usable(s)
+		if rc, ok := s.dialer.(interface{ ReconnectCount() uint64 }); ok {
+			info.Reconnects = rc.ReconnectCount()
+		}
+		switch {
+		case s.draining.Load():
+			info.State = "draining"
+			if since := s.drainingAt.Load(); since != 0 {
+				info.DrainAge = int64(time.Since(time.Unix(0, since)) / time.Second)
+			}
+		case !usable(s):
+			info.State = "unhealthy"
+		case isAct:
+			info.State = "active"
+		case standby[s]:
+			info.State = "standby"
+		default:
+			info.State = "pending"
+		}
 		info.ActiveConns = s.refs.Load()
 		out = append(out, info)
 	}
@@ -2172,8 +2344,23 @@ func probeEgress(ctx context.Context, d sessionDialer) (v4, v6, colo string) {
 	if _, err := io.WriteString(conn, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: opencode-warp\r\nConnection: close\r\n\r\n"); err != nil {
 		return "", "", ""
 	}
-	b, _ := io.ReadAll(io.LimitReader(conn, 8192))
-	return parseTrace(string(b))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return "", "", ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", ""
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err != nil || len(b) > 8192 {
+		return "", "", ""
+	}
+	v4, v6, colo = parseTrace(string(b))
+	if v4 == "" && v6 == "" {
+		return "", "", ""
+	}
+	return
 }
 
 func parseTrace(body string) (v4, v6, colo string) {
@@ -2182,7 +2369,11 @@ func parseTrace(body string) (v4, v6, colo string) {
 		switch {
 		case strings.HasPrefix(line, "ip="):
 			ip := strings.TrimPrefix(line, "ip=")
-			if strings.Contains(ip, ":") {
+			addr, err := netip.ParseAddr(ip)
+			if err != nil {
+				continue
+			}
+			if addr.Is6() {
 				v6 = ip
 			} else {
 				v4 = ip

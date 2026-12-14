@@ -31,7 +31,7 @@ GOFLAGS=-mod=mod GOOS=linux   GOARCH=amd64 go build -o opencode-warp ./cmd/openc
 ```sh
 opencode-warp run -- run -m opencode/deepseek-v4.1-flash-free "hello"
 ```
-Starts an ephemeral proxy on `127.0.0.1:0`, injects `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` (and strips `ALL_PROXY`/`DO_NOT_TRACK`), and shuts down cleanly when `opencode` exits.
+Starts an ephemeral proxy on `127.0.0.1:0`, injects `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` (and strips `ALL_PROXY`), and shuts down cleanly when `opencode` exits.
 
 ### 2. Persistent Daemon Mode
 ```sh
@@ -45,12 +45,14 @@ opencode-warp repair                # clears stranded service.json proxy env aft
 
 Set `OPENCODE_WARP_NO_UPSTREAMS=1` to ignore `OPENCODE_WARP_UPSTREAMS` and the curated `upstreams.txt` entirely (local/direct endpoints only, no background re-curation).
 
-### 3. Optional Quota-Trigger Plugin
-Copy or link `plugin/trigger.js` into OpenCode's plugins directory to automatically ping `/rotate` (debounced) when OpenCode emits a `FreeUsageLimitError` (`429`) session error or retry status.
+### 3. Optional recovery plugin
+
+Run `opencode-warp plugin install` and restart OpenCode. The plugin preserves session identity and schedules bounded continuations for transient network failures. OpenCode handles provider retry windows. Usage denials stop automatic continuation. Manual rotation remains available.
 
 ## Verify
 
 ```sh
+make check
 GOFLAGS=-mod=mod go test -count=1 -race ./cmd/... ./internal/...
 GOFLAGS=-mod=mod go vet ./cmd/... ./internal/...
 ```

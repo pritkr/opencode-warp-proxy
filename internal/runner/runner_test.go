@@ -36,7 +36,7 @@ func TestBuildEnvInjectsProxyAndStripsForbiddenVars(t *testing.T) {
 		envMap[k] = v
 	}
 
-	for _, banned := range []string{"ALL_PROXY", "all_proxy", "DO_NOT_TRACK", "OTEL_SDK_DISABLED"} {
+	for _, banned := range []string{"ALL_PROXY", "all_proxy"} {
 		if val, exists := envMap[banned]; exists {
 			t.Fatalf("expected %s to be stripped, got %q", banned, val)
 		}
@@ -90,8 +90,8 @@ func TestRunProcessSubprocessEnvAndExitCode(t *testing.T) {
 		"HTTPS_PROXY=http://127.0.0.1:8118",
 		"NO_PROXY=localhost,127.0.0.1,::1",
 		"ALL_PROXY=<unset>",
-		"DO_NOT_TRACK=<unset>",
-		"OTEL_SDK_DISABLED=<unset>",
+		"DO_NOT_TRACK=1",
+		"OTEL_SDK_DISABLED=true",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("helper stdout missing %q:\n%s", want, out)

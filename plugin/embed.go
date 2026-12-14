@@ -2,8 +2,8 @@ package plugin
 
 import _ "embed"
 
-// TriggerJS is the embedded OpenCode v2 plugin for quota-header rotation,
-// WARP daemon rotation, and automatic session resume.
+// TriggerJS is the embedded OpenCode v2 plugin for per-session proxy routing
+// and bounded recovery from transient transport failures.
 //
 //go:embed trigger.js
 var TriggerJS []byte

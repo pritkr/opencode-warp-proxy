@@ -6,18 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
-	"time"
 
+	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
 	"github.com/pritkr/opencode-warp-proxy/internal/runner"
-)
-
-const (
-	renameAttempts = 3
-	renameBackoff  = 100 * time.Millisecond
 )
 
 const defaultNoProxy = "localhost,127.0.0.1,::1"
@@ -43,9 +36,17 @@ var (
 // Any existing top-level JSON fields and unrelated env entries are preserved.
 // If path or its parent directories do not exist, they are created.
 func SetServiceProxy(path string, proxyAddr string) error {
+	_, err := InstallServiceProxy(path, proxyAddr)
+	return err
+}
+
+// InstallServiceProxy installs the daemon's temporary settings. The returned
+// cleanup rereads the latest file and restores only fields we still own.
+// A failed cleanup can be retried without republishing the settings.
+func InstallServiceProxy(path, proxyAddr string) (func() error, error) {
 	proxyURL, err := normalizeProxyURL(proxyAddr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	serviceMu.Lock()
@@ -53,7 +54,7 @@ func SetServiceProxy(path string, proxyAddr string) error {
 
 	root, mode, exists, err := readServiceObject(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !exists {
 		root = make(map[string]json.RawMessage)
@@ -62,12 +63,20 @@ func SetServiceProxy(path string, proxyAddr string) error {
 
 	env, err := parseEnvObject(root, path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	rawURL, err := marshalJSONRaw(proxyURL)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	previous := make(map[string]json.RawMessage)
+	for _, key := range proxyEnvKeys {
+		raw, exists := env[key]
+		// A stale entry from this listener would strand clients after stop.
+		if exists && !bytes.Equal(raw, rawURL) {
+			previous[key] = raw
+		}
 	}
 	var existingNoProxy []string
 	for _, k := range []string{"NO_PROXY", "no_proxy"} {
@@ -80,7 +89,7 @@ func SetServiceProxy(path string, proxyAddr string) error {
 	}
 	rawNoProxy, err := marshalJSONRaw(runner.MergeNoProxy(defaultNoProxy, existingNoProxy...))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	env["HTTP_PROXY"] = rawURL
@@ -92,20 +101,60 @@ func SetServiceProxy(path string, proxyAddr string) error {
 	// Bun silently leaks socks5/ALL_PROXY directly; never leave it set.
 	delete(env, "ALL_PROXY")
 	delete(env, "all_proxy")
-	delete(env, "DO_NOT_TRACK")
-	delete(env, "OTEL_SDK_DISABLED")
 
-	rawEnv, err := marshalJSONRaw(env)
-	if err != nil {
-		return err
+	if err := writeServiceEnv(path, root, env, mode); err != nil {
+		return nil, err
 	}
-	root["env"] = rawEnv
-
-	data, err := marshalIndentedJSON(root)
-	if err != nil {
-		return err
+	installed := make(map[string]json.RawMessage)
+	for _, key := range proxyEnvKeys {
+		installed[key] = env[key]
 	}
-	return writeFileAtomic(path, data, mode)
+	var restored bool
+	return func() error {
+		serviceMu.Lock()
+		defer serviceMu.Unlock()
+		if restored {
+			return nil
+		}
+		root, mode, exists, err := readServiceObject(path)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			restored = true
+			return nil
+		}
+		current, err := parseEnvObject(root, path)
+		if err != nil {
+			return err
+		}
+		// Another proxy instance may have replaced HTTP(S) while keeping the
+		// same NO_PROXY and absent ALL_PROXY. Leave its entire setup intact.
+		owned := false
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			if bytes.Equal(current[key], rawURL) {
+				owned = true
+				break
+			}
+		}
+		if owned {
+			for _, key := range proxyEnvKeys {
+				if !bytes.Equal(current[key], installed[key]) {
+					continue
+				}
+				if old, ok := previous[key]; ok {
+					current[key] = old
+				} else {
+					delete(current, key)
+				}
+			}
+			if err := writeServiceEnv(path, root, current, mode); err != nil {
+				return err
+			}
+		}
+		restored = true
+		return nil
+	}, nil
 }
 
 // ClearServiceProxy atomically removes HTTP_PROXY, HTTPS_PROXY, ALL_PROXY,
@@ -140,6 +189,10 @@ func ClearServiceProxy(path string) error {
 		return nil
 	}
 
+	return writeServiceEnv(path, root, env, mode)
+}
+
+func writeServiceEnv(path string, root, env map[string]json.RawMessage, mode os.FileMode) error {
 	rawEnv, err := marshalJSONRaw(env)
 	if err != nil {
 		return err
@@ -150,7 +203,7 @@ func ClearServiceProxy(path string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, mode)
+	return atomicfile.WriteFile(path, data, mode)
 }
 
 // ReadServiceProxy reads the proxy-related environment variables currently set
@@ -265,61 +318,4 @@ func marshalIndentedJSON(v any) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-
-	tmp, err := os.CreateTemp(dir, ".service-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" && mode != 0 {
-		if err := os.Chmod(tmpName, mode); err != nil {
-			return err
-		}
-	}
-	if err := renameFile(os.Rename, tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-// renameFile retries rename up to renameAttempts times, sleeping renameBackoff
-// between attempts. Windows can fail transiently when the destination exists
-// or is briefly locked; on other platforms the first attempt normally wins.
-func renameFile(rename func(oldPath, newPath string) error, oldPath, newPath string) error {
-	var err error
-	for attempt := 0; attempt < renameAttempts; attempt++ {
-		if attempt > 0 {
-			time.Sleep(renameBackoff)
-		}
-		if err = rename(oldPath, newPath); err == nil {
-			return nil
-		}
-	}
-	return err
 }

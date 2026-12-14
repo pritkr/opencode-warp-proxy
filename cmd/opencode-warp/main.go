@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"sync"
+
 	"syscall"
 	"time"
 
@@ -29,6 +29,8 @@ import (
 type poolAdapter struct {
 	*warp.Pool
 }
+
+func (poolAdapter) HandlesDialRecovery() bool { return true }
 
 func (a poolAdapter) Acquire(ctx context.Context) (proxy.DialFunc, func(), error) {
 	df, rel, err := a.Pool.Acquire(ctx)
@@ -133,6 +135,12 @@ func cmdStart(args []string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *addr, err)
+		return 1
+	}
+	defer ln.Close()
 	pool, err := warp.NewPool(ctx, warpPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init warp pool: %v\n", err)
@@ -140,45 +148,14 @@ func cmdStart(args []string) int {
 	}
 	defer func() { _ = pool.Close() }()
 
-	ln, err := net.Listen("tcp", *addr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *addr, err)
-		return 1
-	}
 	listenAddr := ln.Addr().String()
 
 	px := proxy.New(poolAdapter{pool}, listenAddr)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- px.Serve(ln) }()
 
-	var clearMu sync.Mutex
-	serviceCleared := false
-	clearServiceIfNeeded := func() {
-		if !*withService {
-			return
-		}
-		clearMu.Lock()
-		defer clearMu.Unlock()
-		if serviceCleared {
-			return
-		}
-		sp, err := config.ServiceJSONPath()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "clear service.json: %v\n", err)
-			return
-		}
-		if err := config.ClearServiceProxy(sp); err != nil {
-			// Not latched: a later OnStop/defer retry may still succeed.
-			fmt.Fprintf(os.Stderr, "clear service.json: %v\n", err)
-			return
-		}
-		serviceCleared = true
-	}
-
-	ctrl, err := newPoolControlServer(config.ControlAddr(), listenAddr, pool, os.Stdout, func() {
-		clearServiceIfNeeded()
-		cancel()
-	})
+	// Only this goroutine publishes and restores the service file.
+	ctrl, err := newPoolControlServer(config.ControlAddr(), listenAddr, pool, os.Stdout, cancel)
 	if err != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer shutCancel()
@@ -197,7 +174,12 @@ func cmdStart(args []string) int {
 			fmt.Fprintf(os.Stderr, "service.json path: %v\n", err)
 			return 1
 		}
-		if err := config.SetServiceProxy(sp, listenAddr); err != nil {
+		if ctx.Err() != nil {
+			_ = px.Shutdown(ctx)
+			return 0
+		}
+		restore, err := config.InstallServiceProxy(sp, listenAddr)
+		if err != nil {
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer shutCancel()
 			_ = px.Shutdown(shutCtx)
@@ -207,7 +189,11 @@ func cmdStart(args []string) int {
 		if _, err := installTriggerPlugin(); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: install trigger plugin: %v\n", err)
 		}
-		defer clearServiceIfNeeded()
+		defer func() {
+			if err := restore(); err != nil {
+				fmt.Fprintf(os.Stderr, "restore service.json: %v\n", err)
+			}
+		}()
 	}
 
 	sessions := pool.Status()
@@ -229,12 +215,11 @@ func cmdStart(args []string) int {
 	case err := <-serveErr:
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "proxy error: %v\n", err)
-			clearServiceIfNeeded()
+
 			return 1
 		}
 	}
 
-	clearServiceIfNeeded()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
 	_ = px.Shutdown(shutCtx)
@@ -270,10 +255,11 @@ func cmdStop(args []string) int {
 	if stErr == nil && st.ProxyAddr != "" {
 		probeAddr = normalizeProbeAddr(st.ProxyAddr)
 	}
-	deadline := time.Now().Add(6 * time.Second)
+	pollCtx, stopPolling := context.WithTimeout(context.Background(), 6*time.Second)
+	defer stopPolling()
 	stopped := false
-	for time.Now().Before(deadline) {
-		if _, err := control.GetStatus(ctrlAddr); err != nil {
+	for pollCtx.Err() == nil {
+		if _, err := control.GetStatusContext(pollCtx, ctrlAddr); err != nil && pollCtx.Err() == nil {
 			if probeAddr == "" {
 				stopped = true
 				break
@@ -348,6 +334,7 @@ func cmdStatus(args []string) int {
 
 	fmt.Printf("daemon: running (%s, uptime %ds, rotations %d, distinct egress %d)\n",
 		st.ProxyAddr, st.UptimeSeconds, st.Rotations, st.DistinctEgress)
+	fmt.Printf("ready active=%d standby=%d draining=%d unhealthy=%d pending dials=%d timeouts=%d\n", st.ReadyActive, st.ReadyStandby, st.Draining, st.Unhealthy, st.PendingDials, st.DialTimeouts)
 	for _, s := range st.Sessions {
 		mark := " "
 		if s.Active {
@@ -394,6 +381,12 @@ func cmdRun(args []string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer cancel()
 
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *addr, err)
+		return 1
+	}
+	defer ln.Close()
 	pool, err := warp.NewPool(ctx, warpPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init warp pool: %v\n", err)
@@ -401,11 +394,6 @@ func cmdRun(args []string) int {
 	}
 	defer func() { _ = pool.Close() }()
 
-	ln, err := net.Listen("tcp", *addr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *addr, err)
-		return 1
-	}
 	listenAddr := ln.Addr().String()
 
 	px := proxy.New(poolAdapter{pool}, listenAddr)
@@ -413,6 +401,7 @@ func cmdRun(args []string) int {
 	go func() { serveErr <- px.Serve(ln) }()
 	go func() {
 		if err := <-serveErr; err != nil {
+			cancel()
 			fmt.Fprintf(os.Stderr, "opencode-warp: proxy serve error: %v\n", err)
 		}
 	}()
@@ -452,7 +441,14 @@ func cmdRun(args []string) int {
 func newPoolControlServer(ctrlAddr, listenAddr string, pool *warp.Pool, out *os.File, onStop func()) (*control.Server, error) {
 	return control.NewServer(ctrlAddr, control.Config{
 		OnStatus: func() control.Status {
-			return buildStatus(listenAddr, pool.Status())
+			st := buildStatus(listenAddr, pool.Status())
+			metrics := pool.Metrics()
+			st.PendingDials = metrics.PendingDials
+			st.DialTimeouts = metrics.DialTimeouts
+			st.LastSuccessfulDial = metrics.LastSuccess
+			st.LastRefreshError = metrics.RefreshError
+			st.Connecting = metrics.Connecting
+			return st
 		},
 		OnRotateKey: func(rctx context.Context, key string) (control.RotateResponse, error) {
 			info, debounced, err := pool.RotateKey(rctx, key)
@@ -479,6 +475,12 @@ func newPoolControlServer(ctrlAddr, listenAddr string, pool *warp.Pool, out *os.
 			}, nil
 		},
 		OnStop: onStop,
+		OnFailure: func(err error) {
+			fmt.Fprintf(os.Stderr, "control listener failed: %v\n", err)
+			if onStop != nil {
+				onStop()
+			}
+		},
 	})
 }
 
@@ -611,11 +613,17 @@ func cmdDoctor(args []string) int {
 
 	// 1. Daemon & control socket / control.json check.
 	if daemonUp {
-		checks = append(checks, doctorCheck{
-			Name:   "daemon",
-			Status: "ok",
-			Detail: fmt.Sprintf("running on %s (%d distinct egress)", st.ProxyAddr, st.DistinctEgress),
-		})
+		state := "ok"
+		ready := 0
+		for _, s := range st.Sessions {
+			if s.Active {
+				ready++
+			}
+		}
+		if ready == 0 {
+			state = "warn"
+		}
+		checks = append(checks, doctorCheck{Name: "daemon", Status: state, Detail: fmt.Sprintf("running on %s (%d ready active, %d ready standby, %d unhealthy)", st.ProxyAddr, ready, st.ReadyStandby, st.Unhealthy)})
 	} else {
 		c := doctorCheck{Name: "daemon", Status: "ok", Detail: "not running"}
 		if info, err := os.Lstat(ctrlAddr); err == nil {
@@ -822,7 +830,20 @@ func buildStatus(listenAddr string, sessions []warp.SessionInfo) control.Status 
 	}
 	seen := make(map[string]struct{})
 	for _, s := range sessions {
-		st.Sessions = append(st.Sessions, control.SessionSummary{
+		if s.Active {
+			st.ReadyActive++
+		}
+		switch s.State {
+		case "standby":
+			st.ReadyStandby++
+		case "draining":
+			st.Draining++
+		case "unhealthy":
+			st.Unhealthy++
+		}
+		st.Reconnects += s.Reconnects
+		st.OldestDrainAge = max(st.OldestDrainAge, s.DrainAge)
+		st.Sessions = append(st.Sessions, control.SessionSummary{State: s.State,
 			ID:          s.ID,
 			Endpoint:    s.Endpoint,
 			Transport:   s.Transport,
@@ -832,9 +853,10 @@ func buildStatus(listenAddr string, sessions []warp.SessionInfo) control.Status 
 			ActiveConns: s.ActiveConns,
 			Active:      s.Active,
 		})
-		key := s.EgressV4 + "|" + s.EgressV6 + "|" + s.Colo
-		if key != "||" {
-			seen[key] = struct{}{}
+		for _, ip := range []string{s.EgressV4, s.EgressV6} {
+			if ip != "" {
+				seen[ip] = struct{}{}
+			}
 		}
 		if s.Active {
 			st.SessionID = strconv.FormatUint(s.ID, 10)
@@ -866,9 +888,15 @@ func cmdCheckUpstreams(args []string) int {
 			return 1
 		}
 	}
+	var snapshot []byte
 	raw := warp.LoadUpstreamList(path)
 	if *prune {
-		raw = warp.LoadUpstreamFileOnly(path)
+		var readErr error
+		raw, snapshot, readErr = warp.LoadUpstreamFileSnapshot(path)
+		if readErr != nil {
+			fmt.Fprintln(os.Stderr, readErr)
+			return 1
+		}
 	}
 	if warp.UpstreamsDisabled() && !*prune {
 		fmt.Printf("upstreams disabled via OPENCODE_WARP_NO_UPSTREAMS=1 (unset it to check %s)\n", path)
@@ -904,7 +932,7 @@ func cmdCheckUpstreams(args []string) int {
 			fmt.Fprintf(os.Stderr, "skipping prune: curation did not finish (%v)\n", ctx.Err())
 			return 1
 		}
-		if err := warp.PruneUpstreamsFile(path, verified); err != nil {
+		if err := warp.PruneUpstreamsIfUnchanged(path, snapshot, verified); err != nil {
 			fmt.Fprintf(os.Stderr, "prune %s: %v\n", path, err)
 			return 1
 		}

@@ -2,6 +2,7 @@ package warp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -66,9 +67,15 @@ func UpstreamsDisabled() bool {
 // upstreamsFile (if non-empty and present), deduplicated in order.
 // Returns nil when UpstreamsDisabled().
 func LoadUpstreamList(upstreamsFile string) []string {
+	raw, _, _, _ := loadUpstreamSnapshot(upstreamsFile)
+	return raw
+}
+
+func loadUpstreamSnapshot(path string) (raw []string, fileOnly []string, snapshot []byte, err error) {
 	if UpstreamsDisabled() {
-		return nil
+		return nil, nil, nil, nil
 	}
+	fileOnly, snapshot, err = LoadUpstreamFileSnapshot(path)
 
 	seen := make(map[string]struct{})
 	var out []string
@@ -84,28 +91,38 @@ func LoadUpstreamList(upstreamsFile string) []string {
 		out = append(out, raw)
 	}
 	if env := strings.TrimSpace(os.Getenv("OPENCODE_WARP_UPSTREAMS")); env != "" {
-		for _, item := range strings.Split(env, ",") {
+		for _, item := range strings.FieldsFunc(env, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
 			add(item)
 		}
 	}
-	for _, item := range LoadUpstreamFileOnly(upstreamsFile) {
+	for _, item := range fileOnly {
 		add(item)
 	}
-	return out
+	return out, fileOnly, snapshot, err
 }
 
 // LoadUpstreamFileOnly loads upstream proxy URLs only from upstreamsFile.
 func LoadUpstreamFileOnly(upstreamsFile string) []string {
-	if upstreamsFile == "" {
-		return nil
+	entries, _, _ := LoadUpstreamFileSnapshot(upstreamsFile)
+	return entries
+}
+
+// LoadUpstreamFileSnapshot reads entries and their exact source bytes together.
+// A missing file is intentionally empty. Failed reads must not authorize pruning.
+func LoadUpstreamFileSnapshot(path string) ([]string, []byte, error) {
+	if path == "" {
+		return nil, nil, nil
 	}
-	data, err := os.ReadFile(upstreamsFile)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, nil, err
 	}
 	seen := make(map[string]struct{})
 	var out []string
-	sc := bufio.NewScanner(strings.NewReader(string(data)))
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -123,15 +140,58 @@ func LoadUpstreamFileOnly(upstreamsFile string) []string {
 		seen[line] = struct{}{}
 		out = append(out, line)
 	}
-	return out
+	if err := sc.Err(); err != nil {
+		return nil, nil, fmt.Errorf("scan %s: %w", path, err)
+	}
+	return out, data, nil
+}
+
+// PruneUpstreamsIfUnchanged commits a completed scan only against its own input.
+func PruneUpstreamsIfUnchanged(path string, snapshot []byte, verified []FilteredUpstream) error {
+	return pruneUnchanged(path, snapshot, verified)
+}
+
+func pruneUnchanged(path string, snapshot []byte, verified []FilteredUpstream) error {
+	if snapshot == nil {
+		return fmt.Errorf("cannot prune without a file snapshot")
+	}
+	return writeUpstreams(path, snapshot, verified)
 }
 
 // PruneUpstreamsFile atomically writes verified proxies back to path.
 func PruneUpstreamsFile(path string, verified []FilteredUpstream) error {
+	return writeUpstreams(path, nil, verified)
+}
+
+// Serialize cooperating writers only during the final compare and replace.
+// The external verification scan runs without holding this lock.
+func writeUpstreams(path string, snapshot []byte, verified []FilteredUpstream) error {
 	var sb strings.Builder
 	sb.WriteString("# Curated by opencode-warp check-upstreams --prune\n")
 	for _, u := range verified {
 		fmt.Fprintf(&sb, "%s # colo=%s rtt=%dms ip=%s\n", u.RawURL, u.Colo, u.RTT.Milliseconds(), u.ProxyEgress)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	lock := path + ".prune.lock"
+	f, err := os.OpenFile(lock, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("prune lock: %w", err)
+	}
+	// Keep the sidecar inode stable across atomic replacement of the list.
+	defer f.Close()
+	if err := lockPruneFile(f); err != nil {
+		return fmt.Errorf("prune lock: %w", err)
+	}
+	if snapshot != nil {
+		current, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(snapshot, current) {
+			return fmt.Errorf("upstream list changed during verification")
+		}
 	}
 	return atomicfile.WriteFile(path, []byte(sb.String()), 0o600)
 }
@@ -393,12 +453,13 @@ func ipSubnet24(rawIP string) string {
 // chainedWarpDialer runs a full usque HTTP/2 MASQUE tunnel over a TCP upstream
 // proxy (SOCKS5/HTTP), exposing a userspace netstack DialContext without root.
 type chainedWarpDialer struct {
-	tnet      *netstack.Net
-	cancel    context.CancelFunc
-	dev       interface{ Close() error }
-	doneCh    chan struct{}
-	unhealthy atomic.Bool
-	closeOnce sync.Once
+	tnet       *netstack.Net
+	cancel     context.CancelFunc
+	doneCh     chan struct{}
+	lifetime   context.Context
+	ready      atomic.Bool
+	reconnects atomic.Uint64
+	closeOnce  sync.Once
 }
 
 func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity, ep *net.TCPAddr, proxyURL string) (sessionDialer, error) {
@@ -426,63 +487,60 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 	readyCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	var readyOnce sync.Once
-	d := &chainedWarpDialer{tnet: tnet, cancel: cancel, dev: tunDev, doneCh: doneCh}
-
-	var mu sync.Mutex
-	var initialReady bool
-	var lastReady time.Time
-	var rapidFlaps int
-	var dialFails int
-
-	trackedDial := func(dctx context.Context, network, address string) (net.Conn, error) {
-		conn, derr := dialTCP(dctx, network, address)
-		mu.Lock()
-		if derr != nil {
-			if initialReady {
-				dialFails++
-				if dialFails >= 3 {
-					d.unhealthy.Store(true)
-					cancel()
-				}
-			}
-		} else {
-			dialFails = 0
-		}
-		mu.Unlock()
-		return conn, derr
-	}
+	d := &chainedWarpDialer{tnet: tnet, cancel: cancel, lifetime: tctx, doneCh: doneCh}
 
 	go func() {
 		defer close(doneCh)
+		defer cancel()
+		// Supervisor callbacks run serially. A timed-out outage cannot be
+		// retroactively marked ready by a handshake racing its timer.
+		var outage *time.Timer
+		defer func() {
+			if outage != nil {
+				outage.Stop()
+			}
+		}()
+		var lastReady time.Time
+		rapidFlaps := 0
 		api.MaintainTunnel(tctx, api.MaintainTunnelConfig{
-			TLSConfig:       tlsCfg,
-			Endpoint:        ep,
-			UseHTTP2:        true,
-			DialContext:     api.DialContextFunc(trackedDial),
-			MTU:             1280,
-			AlwaysReconnect: true,
-			ReconnectDelay:  2 * time.Second,
-			KeepalivePeriod: 30 * time.Second,
-			Device:          api.NewNetstackAdapter(tunDev),
+			TLSConfig:        tlsCfg,
+			Endpoint:         ep,
+			UseHTTP2:         true,
+			DialContext:      api.DialContextFunc(dialTCP),
+			MTU:              1280,
+			AlwaysReconnect:  true,
+			ReconnectDelay:   500 * time.Millisecond,
+			EstablishTimeout: 8 * time.Second,
+			KeepalivePeriod:  30 * time.Second,
+			Device:           api.NewNetstackAdapter(tunDev),
+			CloseDevice:      func() { _ = tunDev.Close() },
+			OnUnavailable: func() {
+				d.ready.Store(false)
+				if tctx.Err() == nil {
+					outage = time.AfterFunc(30*time.Second, cancel)
+				}
+			},
 			OnReady: func() {
 				now := time.Now()
-				mu.Lock()
-				if !initialReady {
-					initialReady = true
-					lastReady = now
-				} else {
+				if outage != nil {
+					if !outage.Stop() {
+						cancel()
+						return
+					}
+					outage = nil
+					d.reconnects.Add(1)
 					if now.Sub(lastReady) < 20*time.Second {
 						rapidFlaps++
-						if rapidFlaps >= 3 {
-							d.unhealthy.Store(true)
-							cancel()
-						}
 					} else {
 						rapidFlaps = 0
 					}
-					lastReady = now
+					if rapidFlaps >= 3 {
+						cancel()
+						return
+					}
 				}
-				mu.Unlock()
+				lastReady = now
+				d.ready.Store(true)
 				readyOnce.Do(func() { close(readyCh) })
 			},
 		})
@@ -499,50 +557,40 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 	select {
 	case <-readyCh:
 		return d, nil
+	case <-doneCh:
+		return nil, fmt.Errorf("chained %s tunnel stopped before readiness", label)
 	case <-waitCtx.Done():
-		cancel()
-		_ = tunDev.Close()
-		select {
-		case <-doneCh:
-		case <-time.After(250 * time.Millisecond):
-		}
+		_ = d.Close()
 		return nil, fmt.Errorf("chained %s tunnel timeout: %w", label, waitCtx.Err())
 	}
 }
 
 func (c *chainedWarpDialer) Healthy() bool {
-	if c.unhealthy.Load() {
-		return false
-	}
-	if c.doneCh != nil {
-		select {
-		case <-c.doneCh:
-			return false
-		default:
-		}
-	}
-	return true
+	return c.ready.Load() && c.lifetime.Err() == nil
 }
 
+func (c *chainedWarpDialer) Reconnecting() bool {
+	return !c.ready.Load() && c.lifetime.Err() == nil
+}
+
+func (c *chainedWarpDialer) ReconnectCount() uint64 { return c.reconnects.Load() }
+
 func (c *chainedWarpDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	if !c.Healthy() {
+		return nil, net.ErrClosed
+	}
 	return c.tnet.DialContext(ctx, "tcp", target)
 }
 
 func (c *chainedWarpDialer) Close() error {
-	c.cancel()
-	var err error
 	c.closeOnce.Do(func() {
-		if c.dev != nil {
-			err = c.dev.Close()
-		}
-		if c.doneCh != nil {
-			select {
-			case <-c.doneCh:
-			case <-time.After(250 * time.Millisecond):
-			}
+		c.cancel()
+		select {
+		case <-c.doneCh:
+		case <-time.After(250 * time.Millisecond):
 		}
 	})
-	return err
+	return nil
 }
 
 type tcpSessionDialer struct {

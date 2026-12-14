@@ -1,4 +1,4 @@
-GOFLAGS := -mod=mod
+export GOFLAGS := -mod=mod
 BINARY := opencode-warp
 INSTALL_BIN := $(HOME)/.local/bin/$(BINARY)
 
@@ -18,6 +18,8 @@ vet:
 	go vet ./cmd/... ./internal/...
 
 check: vet test
+	cd third_party/usque && go test -count=1 -race ./api ./internal
+	bun test plugin/
 
 cross:
 	GOOS=windows GOARCH=amd64 go build -o $(BINARY).exe ./cmd/opencode-warp

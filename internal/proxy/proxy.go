@@ -24,7 +24,11 @@ import (
 // DefaultAddr is the loopback listen address used when none is configured.
 const DefaultAddr = "127.0.0.1:8118"
 
-const defaultDialTimeout = 8 * time.Second
+const (
+	defaultDialTimeout = 12 * time.Second
+	upstreamDrainGrace = 2 * time.Second
+	maxPendingDials    = 256
+)
 
 // DialFunc dials host:port through a pooled session.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -51,6 +55,7 @@ type Server struct {
 	pool        Pool
 	addr        string
 	dialTimeout time.Duration
+	dialSlots   chan struct{}
 	baseCtx     context.Context
 	baseCancel  context.CancelFunc
 
@@ -70,6 +75,7 @@ func New(pool Pool, addr string) *Server {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
 		pool:       pool,
+		dialSlots:  make(chan struct{}, maxPendingDials),
 		addr:       addr,
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
@@ -175,13 +181,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		s.mu.Lock()
+		pending := make([]net.Conn, 0, len(s.conns)+len(s.ups))
 		for c := range s.conns {
-			_ = c.Close()
+			pending = append(pending, c)
 		}
 		for c := range s.ups {
-			_ = c.Close()
+			pending = append(pending, c)
 		}
 		s.mu.Unlock()
+		for _, c := range pending {
+			_ = c.Close()
+		}
 		return ctx.Err()
 	}
 }
@@ -228,14 +238,13 @@ func (s *Server) handleConnect(client net.Conn, req *http.Request) {
 		writeStatus(client, http.StatusBadGateway, "proxy dial failed")
 		return
 	}
-	s.trackUp(up)
 	defer func() {
-		_ = up.Close()
+		closeDial(up, release)
 		s.untrackUp(up)
-		if release != nil {
-			release()
-		}
 	}()
+	if !s.trackUp(up) {
+		return
+	}
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
@@ -267,14 +276,13 @@ func (s *Server) handlePlain(client net.Conn, req *http.Request) {
 		writeStatus(client, http.StatusBadGateway, "proxy dial failed")
 		return
 	}
-	s.trackUp(up)
 	defer func() {
-		_ = up.Close()
+		closeDial(up, release)
 		s.untrackUp(up)
-		if release != nil {
-			release()
-		}
 	}()
+	if !s.trackUp(up) {
+		return
+	}
 
 	req.URL.Scheme = ""
 	req.URL.Host = ""
@@ -341,90 +349,87 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 	if s.pool == nil {
 		return nil, nil, fmt.Errorf("no warp pool configured")
 	}
-	acquire := func(acqCtx context.Context) (DialFunc, func(), error) {
-		if kp, ok := s.pool.(KeyedPool); ok {
-			return kp.AcquireFor(acqCtx, key)
+	// A single budget includes admission, acquisition, failover and establishment.
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case s.dialSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	type result struct {
+		conn    net.Conn
+		release func()
+		err     error
+	}
+	// Bound even dialers that ignore cancellation. The worker owns both the
+	// connection and lease until the caller accepts the unbuffered handoff.
+	ch := make(chan result)
+	go func() {
+		defer func() { <-s.dialSlots }()
+		conn, release, err := s.dialPooled(ctx, target, key)
+		select {
+		case ch <- result{conn, release, err}:
+		case <-ctx.Done():
+			closeDial(conn, release)
 		}
-		return s.pool.Acquire(acqCtx)
+	}()
+	select {
+	case res := <-ch:
+		if err := ctx.Err(); err != nil {
+			closeDial(res.conn, res.release)
+			return nil, nil, err
+		}
+		return res.conn, res.release, res.err
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
 	}
-	acqTimeout := timeout
-	if acqTimeout < 12*time.Second && s.dialTimeout <= 0 {
-		acqTimeout = 12 * time.Second
+}
+
+func closeDial(conn net.Conn, release func()) {
+	if conn != nil {
+		_ = conn.Close()
 	}
-	for attempt := range 3 {
-		acqCtx, acqCancel := context.WithTimeout(ctx, acqTimeout)
-		dial, release, err := acquire(acqCtx)
-		acqCancel()
+	if release != nil {
+		release()
+	}
+}
+
+func (s *Server) dialPooled(ctx context.Context, target, key string) (net.Conn, func(), error) {
+	fp, canRetry := s.pool.(FailoverPool)
+	if owner, ok := s.pool.(interface{ HandlesDialRecovery() bool }); ok && owner.HandlesDialRecovery() {
+		canRetry = false
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		var dial DialFunc
+		var release func()
+		var err error
+		if kp, ok := s.pool.(KeyedPool); ok {
+			dial, release, err = kp.AcquireFor(ctx, key)
+		} else {
+			dial, release, err = s.pool.Acquire(ctx)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
-		dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
-		type dialRes struct {
-			conn net.Conn
-			err  error
+		if err = ctx.Err(); err != nil {
+			closeDial(nil, release)
+			return nil, nil, err
 		}
-		ch := make(chan dialRes, 1)
-		go func() {
-			c, derr := dial(dialCtx, "tcp", target)
-			ch <- dialRes{c, derr}
-		}()
-		timer := time.NewTimer(timeout)
-		var conn net.Conn
-		timedOut := false
-		select {
-		case res := <-ch:
-			timer.Stop()
-			conn, err = res.conn, res.err
-		case <-timer.C:
-			timedOut = true
-			dialCancel()
-			go func(rel func()) {
-				defer func() {
-					_ = recover()
-					rel()
-				}()
-				if res := <-ch; res.conn != nil {
-					_ = res.conn.Close()
-				}
-			}(release)
-			err = fmt.Errorf("proxy dial timeout after %s", timeout)
-		case <-ctx.Done():
-			timedOut = true
-			timer.Stop()
-			dialCancel()
-			go func(rel func()) {
-				defer func() {
-					_ = recover()
-					rel()
-				}()
-				if res := <-ch; res.conn != nil {
-					_ = res.conn.Close()
-				}
-			}(release)
-			err = ctx.Err()
-		}
+		conn, err := dial(ctx, "tcp", target)
 		if err == nil {
-			dialCancel()
 			return conn, release, nil
 		}
-		dialCancel()
-		if attempt < 2 && ctx.Err() == nil && !isLocalTargetDNSError(err, target) {
-			if fp, ok := s.pool.(FailoverPool); ok {
-				failCtx, failCancel := context.WithTimeout(ctx, 15*time.Second)
-				fp.FailoverKey(failCtx, key)
-				failCancel()
-				if !timedOut {
-					release()
-				}
-				continue
-			}
+		closeDial(conn, release)
+		if !canRetry || ctx.Err() != nil || errors.Is(err, context.Canceled) || isLocalTargetDNSError(err, target) {
+			return nil, nil, err
 		}
-		if !timedOut {
-			release()
-		}
-		return nil, nil, err
+		canRetry = false
+		fp.FailoverKey(ctx, key)
 	}
-	return nil, nil, fmt.Errorf("proxy dial failed")
 }
 
 func proxyAuthUser(hdr string) string {
@@ -488,15 +493,14 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
-func (s *Server) trackUp(c net.Conn) {
-	if c == nil {
-		return
-	}
+func (s *Server) trackUp(c net.Conn) bool {
 	s.mu.Lock()
-	if s.ups != nil {
-		s.ups[c] = struct{}{}
+	defer s.mu.Unlock()
+	if s.closed || c == nil {
+		return false
 	}
-	s.mu.Unlock()
+	s.ups[c] = struct{}{}
+	return true
 }
 
 func (s *Server) untrackUp(c net.Conn) {
@@ -515,30 +519,33 @@ func (b *bufferedConn) CloseWrite() error {
 	return b.Conn.Close()
 }
 
-// relay copies both directions, propagating half-closes, then returns when
-// both directions have finished. Callers close both conns.
-func relay(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(b, a)
-		closeWrite(b)
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(a, b)
-		closeWrite(a)
-		done <- struct{}{}
-	}()
-	<-done
-	<-done
-}
-
-func closeWrite(c net.Conn) {
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	} else {
-		_ = c.Close()
+// Client EOF can precede a long response. Upstream EOF bounds only the
+// remaining upload. A fatal copy error interrupts both directions immediately.
+func relay(client, upstream net.Conn) {
+	done := make(chan error, 2)
+	copyTo := func(dst, src net.Conn, response bool) {
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+				err = cw.CloseWrite()
+			} else {
+				err = dst.Close()
+			}
+		}
+		if err == nil && response {
+			deadline := time.Now().Add(upstreamDrainGrace)
+			_ = client.SetReadDeadline(deadline)
+			_ = upstream.SetWriteDeadline(deadline)
+		}
+		done <- err
 	}
+	go copyTo(upstream, client, false)
+	go copyTo(client, upstream, true)
+	if err := <-done; err != nil {
+		_ = client.Close()
+		_ = upstream.Close()
+	}
+	<-done
 }
 
 func writeStatus(w io.Writer, code int, msg string) {

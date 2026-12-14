@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	connectip "github.com/Diniboy1123/connect-ip-go"
 	"github.com/quic-go/quic-go"
@@ -252,6 +253,11 @@ func newHTTP2ClientWithDialer(baseTLSConfig *tls.Config, endpoint *net.TCPAddr, 
 
 	if dialTCP != nil {
 		transport := &http2.Transport{
+			// Each tunnel owns one CONNECT stream and one transport. Detect silent
+			// network loss and release its socket promptly when that stream ends.
+			IdleConnTimeout: time.Second,
+			ReadIdleTimeout: 15 * time.Second,
+			PingTimeout:     5 * time.Second,
 			DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
 				conn, err := dialTCP(ctx, network, endpoint.String())
 				if err != nil {

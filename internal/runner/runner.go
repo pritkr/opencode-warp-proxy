@@ -14,16 +14,11 @@ import (
 const NoProxyList = "localhost,127.0.0.1,::1"
 
 var strippedEnvKeys = map[string]struct{}{
-	"ALL_PROXY":         {},
-	"DO_NOT_TRACK":      {},
-	"OTEL_SDK_DISABLED": {},
-	"HTTP_PROXY":        {},
-	"HTTPS_PROXY":       {},
-	"NO_PROXY":          {},
+	"ALL_PROXY": {},
 }
 
 // RunOpenCode spawns opencode with proxy environment variables injected and
-// telemetry/ALL_PROXY variables stripped, forwarding stdio and returning its exit code.
+// ALL_PROXY variables stripped, forwarding stdio and returning its exit code.
 func RunOpenCode(ctx context.Context, proxyAddr string, args []string) (int, error) {
 	return RunOpenCodeWithEnv(ctx, proxyAddr, nil, args)
 }
@@ -70,7 +65,7 @@ func MergeNoProxy(defaults string, existing ...string) string {
 }
 
 // BuildEnv returns a copy of base with HTTP_PROXY, HTTPS_PROXY, and NO_PROXY set
-// for proxyAddr, and ALL_PROXY, DO_NOT_TRACK, and OTEL_SDK_DISABLED stripped.
+// for proxyAddr, and ALL_PROXY stripped.
 func BuildEnv(base []string, proxyAddr string) []string {
 	out := make([]string, 0, len(base)+6)
 	var existingNoProxy []string
