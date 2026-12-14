@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|not available in your country|Too Many Requests|QuotaExceeded|\b(?:status(?:Code)?["']?\s*[:=]\s*|HTTP[/\s\d.]*)429\b/i;
+const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|used today's free messages|Upgrade to OpenCode Go|provider\.free-limit|not available in your country|Too Many Requests|QuotaExceeded|\b(?:status(?:Code)?["']?\s*[:=]\s*|HTTP[/\s\d.]*)429\b/i;
 const TRANSIENT_RE = /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_PROXY_TUNNEL|502 Bad Gateway|Endpoint is unavailable|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
 const PROXY_502_RE = /ERR_PROXY_TUNNEL|502 Bad Gateway/i;
 const DEBOUNCE_MS = 250;
