@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -790,13 +791,21 @@ func realFactory(tlsCfg *tls.Config, idn *identity) sessionFactory {
 			}
 			return tcpSessionDialer{dialTCP}, nil
 		}
-		// ResolveLocally with the OS resolver matches stock usque l4-http-proxy
-		// defaults; hostname targets are resolved locally before CONNECT.
+		// Query public DNS with PreferIPv6 so IPv4-only hosts (e.g. Windows
+		// without a local IPv6 route) still receive AAAA records and route
+		// over each WARP session's unique IPv6 /64 instead of shared IPv4.
 		return api.NewL4Proxy(api.L4ProxyConfig{
-			TLSConfig:      tlsCfg,
-			QUICConfig:     qcfg,
-			Endpoint:       ep.udp,
-			DNSResolver:    &api.TunnelDNSResolver{UseOSResolver: true, PreferIPv6: true},
+			TLSConfig:  tlsCfg,
+			QUICConfig: qcfg,
+			Endpoint:   ep.udp,
+			DNSResolver: &api.TunnelDNSResolver{
+				DNSAddrs: []netip.Addr{
+					netip.MustParseAddr("1.1.1.1"),
+					netip.MustParseAddr("1.0.0.1"),
+				},
+				Timeout:    3 * time.Second,
+				PreferIPv6: true,
+			},
 			ResolveLocally: true,
 		})
 	}

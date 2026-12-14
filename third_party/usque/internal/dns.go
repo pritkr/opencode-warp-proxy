@@ -102,7 +102,7 @@ func (r TunnelDNSResolver) Resolve(ctx context.Context, name string) (net.IP, er
 			}
 			ips, err := resolver.LookupIP(queryCtx, "ip", name)
 			if err == nil && len(ips) > 0 {
-				results <- result{ip: ips[0], err: nil}
+				results <- result{ip: pickIP(ips, r.PreferIPv6), err: nil}
 			} else {
 				results <- result{ip: nil, err: err}
 			}
@@ -121,6 +121,9 @@ func (r TunnelDNSResolver) Resolve(ctx context.Context, name string) (net.IP, er
 		lastErr = res.err
 	}
 
+	if ips, err := net.DefaultResolver.LookupIP(ctx, "ip", name); err == nil && len(ips) > 0 {
+		return pickIP(ips, r.PreferIPv6), nil
+	}
 	return nil, fmt.Errorf("all DNS servers failed: %v", lastErr)
 }
 
