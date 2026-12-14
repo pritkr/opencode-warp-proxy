@@ -88,6 +88,7 @@ type sessionState struct {
 type trackedConn struct {
 	net.Conn
 	sess *sessionState
+	key  string
 	once sync.Once
 }
 
@@ -106,11 +107,15 @@ func (c *trackedConn) CloseWrite() error {
 }
 
 func (s *sessionState) dialTracked(ctx context.Context, addr string) (net.Conn, error) {
+	return s.dialTrackedForKey(ctx, addr, "")
+}
+
+func (s *sessionState) dialTrackedForKey(ctx context.Context, addr, key string) (net.Conn, error) {
 	conn, err := s.dialer.DialContext(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	tc := &trackedConn{Conn: conn, sess: s}
+	tc := &trackedConn{Conn: conn, sess: s, key: key}
 	s.connMu.Lock()
 	if s.draining.Load() || s.done.Load() {
 		s.connMu.Unlock()
@@ -134,16 +139,33 @@ func (s *sessionState) untrackConn(c *trackedConn) {
 }
 
 func (s *sessionState) closeConns() {
+	s.closeConnsForKey("")
+}
+
+// closeConnsForKey closes tracked tunnels belonging to key (or all tracked
+// tunnels when key is empty) so rotating one session doesn't ECONNRESET
+// sibling sessions sharing the draining slot mid-stream.
+func (s *sessionState) closeConnsForKey(key string) {
 	s.connMu.Lock()
 	if len(s.conns) == 0 {
 		s.connMu.Unlock()
 		return
 	}
-	conns := make([]*trackedConn, 0, len(s.conns))
-	for c := range s.conns {
-		conns = append(conns, c)
+	var conns []*trackedConn
+	if key == "" {
+		conns = make([]*trackedConn, 0, len(s.conns))
+		for c := range s.conns {
+			conns = append(conns, c)
+		}
+		s.conns = nil
+	} else {
+		for c := range s.conns {
+			if c.key == key {
+				conns = append(conns, c)
+				delete(s.conns, c)
+			}
+		}
 	}
-	s.conns = nil
 	s.connMu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
@@ -675,7 +697,13 @@ func (p *Pool) triggerWake() {
 func (p *Pool) maintenanceLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	lastTick := time.Now()
 	for {
+		now := time.Now()
+		if now.Sub(lastTick) > 90*time.Second {
+			p.handleWake()
+		}
+		lastTick = now
 		p.maintainOnce()
 		select {
 		case <-p.stopCh:
@@ -686,18 +714,87 @@ func (p *Pool) maintenanceLoop() {
 	}
 }
 
+// handleWake flushes pre-sleep standby tunnels and triggers upstream re-curation
+// so sessions recover cleanly after OS sleep/wake or prolonged suspension.
+func (p *Pool) handleWake() {
+	var toClose []*sessionState
+	p.mu.Lock()
+	if !p.closed {
+		for _, sb := range p.standby {
+			sb.draining.Store(true)
+			toClose = append(toClose, sb)
+		}
+		p.standby = nil
+		var kept []*sessionState
+		for _, s := range p.active {
+			if s.refs.Load() == 0 {
+				s.draining.Store(true)
+				toClose = append(toClose, s)
+			} else {
+				kept = append(kept, s)
+			}
+		}
+		p.active = kept
+	}
+	hasUpstreams := p.upstreamsPath != "" || strings.TrimSpace(os.Getenv("OPENCODE_WARP_UPSTREAMS")) != ""
+	p.mu.Unlock()
+
+	for _, s := range toClose {
+		p.closeSession(s)
+	}
+	if hasUpstreams && !UpstreamsDisabled() {
+		go p.reCurateOnce()
+	}
+}
+
 func (p *Pool) maintainOnce() {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
 	}
-	needActive := len(p.active) < p.minActive
-	needStandby := len(p.standby) < p.standbyTarget && p.maxActive > 1
-	// Scale down excess idle slots above minActive after 5 minutes unused, and
-	// sweep stale, cooled-down, or superseded standby slots.
+	// Scale down excess idle slots above minActive after 5 minutes unused,
+	// evict unhealthy or dropped-upstream active slots, and sweep stale,
+	// cooled-down, or superseded standby slots.
 	var toDrain []*sessionState
+	var toRemoveNoClose []*sessionState
 	now := time.Now()
+
+	var chainedSet map[string]struct{}
+	if len(p.chainedEndpoints) > 0 {
+		chainedSet = make(map[string]struct{}, len(p.chainedEndpoints))
+		for _, ep := range p.chainedEndpoints {
+			chainedSet[ep.upstream] = struct{}{}
+		}
+	}
+
+	if len(p.active) > 0 {
+		var kept []*sessionState
+		for _, s := range p.active {
+			if !usable(s) {
+				s.draining.Store(true)
+				if s.refs.Load() == 0 {
+					toDrain = append(toDrain, s)
+				} else {
+					toRemoveNoClose = append(toRemoveNoClose, s)
+				}
+				continue
+			}
+			droppedUpstream := false
+			if s.upstream != "" && len(chainedSet) > 0 {
+				_, ok := chainedSet[s.upstream]
+				droppedUpstream = !ok
+			}
+			if droppedUpstream && s.refs.Load() == 0 {
+				s.draining.Store(true)
+				toDrain = append(toDrain, s)
+				continue
+			}
+			kept = append(kept, s)
+		}
+		p.active = kept
+	}
+
 	if len(p.active) > p.minActive {
 		var kept []*sessionState
 		for _, s := range p.active {
@@ -707,7 +804,7 @@ func (p *Pool) maintainOnce() {
 				kept = append(kept, s)
 			}
 		}
-		if len(toDrain) > 0 {
+		if len(toDrain) > 0 || len(kept) != len(p.active) {
 			p.active = kept
 			for _, d := range toDrain {
 				d.draining.Store(true)
@@ -726,7 +823,12 @@ func (p *Pool) maintainOnce() {
 		for _, sb := range p.standby {
 			stale := !sb.info.CreatedAt.IsZero() && now.Sub(sb.info.CreatedAt) > 10*time.Minute
 			superseded := sb.upstream == "" && hasUsableChained
-			if !usable(sb) || stale || p.isSessionCooledLocked(sb, now) || superseded {
+			droppedUpstream := false
+			if sb.upstream != "" && len(chainedSet) > 0 {
+				_, ok := chainedSet[sb.upstream]
+				droppedUpstream = !ok
+			}
+			if !usable(sb) || stale || p.isSessionCooledLocked(sb, now) || superseded || droppedUpstream {
 				sb.draining.Store(true)
 				toCloseStandby = append(toCloseStandby, sb)
 				continue
@@ -735,8 +837,23 @@ func (p *Pool) maintainOnce() {
 		}
 		p.standby = keptStandby
 	}
-	needActive = len(p.active) < p.minActive
-	needStandby = len(p.standby) < p.standbyTarget && p.maxActive > 1
+	// Proactively rotate at most one stale idle active slot (>30m old, >10m idle)
+	// when a healthy standby slot is ready to take its place seamlessly.
+	if len(p.standby) > 0 {
+		for i, s := range p.active {
+			if s.refs.Load() == 0 && !s.info.CreatedAt.IsZero() && now.Sub(s.info.CreatedAt) > 30*time.Minute && now.Sub(time.Unix(0, s.lastUsed.Load())) > 10*time.Minute {
+				if sb := p.popStandbyLocked(s); sb != nil {
+					s.draining.Store(true)
+					p.active[i] = sb
+					toDrain = append(toDrain, s)
+					break
+				}
+			}
+		}
+	}
+	_ = toRemoveNoClose
+	needActive := len(p.active) < p.minActive
+	needStandby := len(p.standby) < p.standbyTarget && p.maxActive > 1
 	p.mu.Unlock()
 
 	for _, d := range toDrain {
@@ -1116,8 +1233,18 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 }
 
 // usable reports whether s can serve new acquisitions.
+type healthChecker interface {
+	Healthy() bool
+}
+
 func usable(s *sessionState) bool {
-	return s != nil && !s.done.Load() && !s.draining.Load()
+	if s == nil || s.done.Load() || s.draining.Load() {
+		return false
+	}
+	if hc, ok := s.dialer.(healthChecker); ok && !hc.Healthy() {
+		return false
+	}
+	return true
 }
 
 func (p *Pool) isActiveLocked(s *sessionState) bool {
@@ -1360,7 +1487,7 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 		default:
 			return nil, fmt.Errorf("unsupported network %q", network)
 		}
-		conn, err := sess.dialTracked(ctx, addr)
+		conn, err := sess.dialTrackedForKey(ctx, addr, key)
 		if err == nil {
 			return conn, nil
 		}
@@ -1391,7 +1518,7 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 		if aerr != nil {
 			return nil, err
 		}
-		conn, derr := next.dialTracked(ctx, addr)
+		conn, derr := next.dialTrackedForKey(ctx, addr, key)
 		if derr != nil {
 			next.release(p)
 			return nil, err
@@ -1430,6 +1557,37 @@ func (p *Pool) FailoverKey(ctx context.Context, key string) {
 	_, _, _ = p.rotateKey(ctx, key, false)
 }
 
+func (p *Pool) countBindingsLocked(s *sessionState) int {
+	if s == nil {
+		return 0
+	}
+	n := 0
+	for _, b := range p.bindings {
+		if b.sess == s {
+			n++
+		}
+	}
+	return n
+}
+
+// pickLeastBoundActiveLocked picks the healthy, non-cooled active session
+// (excluding exclude) with the fewest bound keys, breaking ties by refs.
+func (p *Pool) pickLeastBoundActiveLocked(exclude *sessionState, now time.Time) *sessionState {
+	var best *sessionState
+	bestScore := int64(1 << 60)
+	for _, s := range p.active {
+		if s == exclude || !usable(s) || p.isSessionCooledLocked(s, now) {
+			continue
+		}
+		score := int64(p.countBindingsLocked(s))*1000 + s.refs.Load()
+		if best == nil || score < bestScore {
+			best = s
+			bestScore = score
+		}
+	}
+	return best
+}
+
 func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (SessionInfo, bool, error) {
 	p.mu.Lock()
 	if p.closed {
@@ -1447,10 +1605,16 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 				}
 				if p.isActiveLocked(repl) {
 					if !p.isV6CooledDownLocked(repl.info.EgressV6) && now.Sub(repl.info.CreatedAt) < 5*time.Second {
-						p.setBindingLocked(key, repl, now)
-						info := repl.info
+						chosen := repl
+						if p.countBindingsLocked(repl) >= 2 && len(p.active) > 1 {
+							if alt := p.pickLeastBoundActiveLocked(b.sess, now); alt != nil {
+								chosen = alt
+							}
+						}
+						p.setBindingLocked(key, chosen, now)
+						info := chosen.info
 						info.Active = true
-						info.ActiveConns = repl.refs.Load()
+						info.ActiveConns = chosen.refs.Load()
 						p.mu.Unlock()
 						return info, true, nil
 					}
@@ -1502,7 +1666,7 @@ func (p *Pool) popStandbyLocked(prev *sessionState) *sessionState {
 			ok := true
 			if prev != nil {
 				ok = egressKnown(sb.info) && egressDiffers(prev.info, sb.info) && !p.isV6CooledDownLocked(sb.info.EgressV6)
-				if ok && sb.info.Transport == "direct" && p.localV6ExhaustedLocked() {
+				if ok && sb.upstream == "" && p.localV6ExhaustedLocked() {
 					ok = false
 				}
 			}
@@ -1563,10 +1727,19 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 			info := existing.info
 			info.Active = true
 			if existing.sess != nil {
+				chosen := existing.sess
+				nowWait := time.Now()
 				if key != "" && p.isActiveLocked(existing.sess) {
-					p.setBindingLocked(key, existing.sess, time.Now())
+					if p.countBindingsLocked(existing.sess) >= 2 && len(p.active) > 1 {
+						if alt := p.pickLeastBoundActiveLocked(prev, nowWait); alt != nil {
+							chosen = alt
+						}
+					}
+					p.setBindingLocked(key, chosen, nowWait)
 				}
-				info.ActiveConns = existing.sess.refs.Load()
+				info = chosen.info
+				info.Active = true
+				info.ActiveConns = chosen.refs.Load()
 			}
 			p.mu.Unlock()
 			return info, true, nil
@@ -1760,7 +1933,13 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	if prev != nil {
 		for k, b := range p.bindings {
 			if b.sess == prev {
-				p.bindings[k] = bindingEntry{sess: cand, lastSeen: nowAfter}
+				dest := cand
+				if len(p.active) > 1 && p.countBindingsLocked(cand) >= 2 {
+					if alt := p.pickLeastBoundActiveLocked(prev, nowAfter); alt != nil {
+						dest = alt
+					}
+				}
+				p.bindings[k] = bindingEntry{sess: dest, lastSeen: nowAfter}
 			}
 		}
 		if len(p.replacedBy) > 256 {
@@ -1801,9 +1980,9 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	p.mu.Unlock()
 
 	if prev != nil && prev != cand {
-		// Sever existing keep-alive tunnels ONLY on the retired slot so
-		// other active slots and their SSE streams remain untouched.
-		prev.closeConns()
+		// Sever existing keep-alive tunnels ONLY for the rotating key on the
+		// retired slot so sibling sessions finish their in-flight streams cleanly.
+		prev.closeConnsForKey(key)
 	}
 	for _, s := range extraDrain {
 		s.closeConns()

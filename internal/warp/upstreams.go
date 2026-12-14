@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Diniboy1123/usque/api"
@@ -396,6 +397,7 @@ type chainedWarpDialer struct {
 	cancel    context.CancelFunc
 	dev       interface{ Close() error }
 	doneCh    chan struct{}
+	unhealthy atomic.Bool
 	closeOnce sync.Once
 }
 
@@ -424,19 +426,63 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 	readyCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	var readyOnce sync.Once
+	d := &chainedWarpDialer{tnet: tnet, cancel: cancel, dev: tunDev, doneCh: doneCh}
+
+	var mu sync.Mutex
+	var initialReady bool
+	var lastReady time.Time
+	var rapidFlaps int
+	var dialFails int
+
+	trackedDial := func(dctx context.Context, network, address string) (net.Conn, error) {
+		conn, derr := dialTCP(dctx, network, address)
+		mu.Lock()
+		if derr != nil {
+			if initialReady {
+				dialFails++
+				if dialFails >= 3 {
+					d.unhealthy.Store(true)
+					cancel()
+				}
+			}
+		} else {
+			dialFails = 0
+		}
+		mu.Unlock()
+		return conn, derr
+	}
+
 	go func() {
 		defer close(doneCh)
 		api.MaintainTunnel(tctx, api.MaintainTunnelConfig{
 			TLSConfig:       tlsCfg,
 			Endpoint:        ep,
 			UseHTTP2:        true,
-			DialContext:     api.DialContextFunc(dialTCP),
+			DialContext:     api.DialContextFunc(trackedDial),
 			MTU:             1280,
 			AlwaysReconnect: true,
 			ReconnectDelay:  2 * time.Second,
 			KeepalivePeriod: 30 * time.Second,
 			Device:          api.NewNetstackAdapter(tunDev),
 			OnReady: func() {
+				now := time.Now()
+				mu.Lock()
+				if !initialReady {
+					initialReady = true
+					lastReady = now
+				} else {
+					if now.Sub(lastReady) < 20*time.Second {
+						rapidFlaps++
+						if rapidFlaps >= 3 {
+							d.unhealthy.Store(true)
+							cancel()
+						}
+					} else {
+						rapidFlaps = 0
+					}
+					lastReady = now
+				}
+				mu.Unlock()
 				readyOnce.Do(func() { close(readyCh) })
 			},
 		})
@@ -452,7 +498,7 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 	defer waitCancel()
 	select {
 	case <-readyCh:
-		return &chainedWarpDialer{tnet: tnet, cancel: cancel, dev: tunDev, doneCh: doneCh}, nil
+		return d, nil
 	case <-waitCtx.Done():
 		cancel()
 		_ = tunDev.Close()
@@ -462,6 +508,20 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 		}
 		return nil, fmt.Errorf("chained %s tunnel timeout: %w", label, waitCtx.Err())
 	}
+}
+
+func (c *chainedWarpDialer) Healthy() bool {
+	if c.unhealthy.Load() {
+		return false
+	}
+	if c.doneCh != nil {
+		select {
+		case <-c.doneCh:
+			return false
+		default:
+		}
+	}
+	return true
 }
 
 func (c *chainedWarpDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {

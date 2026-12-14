@@ -945,3 +945,88 @@ func TestPickLocalEndpointCyclesWhenAllCooled(t *testing.T) {
 		t.Fatalf("expected all-cooled fallback to cycle endpoints, got %q twice", first.label)
 	}
 }
+
+type unhealthyFakeDialer struct {
+	fakeDialer
+	healthy atomic.Bool
+}
+
+func (u *unhealthyFakeDialer) Healthy() bool { return u.healthy.Load() }
+
+func TestMaintainOnceEvictsUnhealthyAndSwapsStaleActive(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	unhealthyD := &unhealthyFakeDialer{fakeDialer: fakeDialer{ep: "u1"}}
+	unhealthyD.healthy.Store(false)
+	staleD := &fakeDialer{ep: "stale"}
+	freshStandbyD := &fakeDialer{ep: "fresh"}
+
+	now := time.Now()
+	sUnhealthy := &sessionState{info: SessionInfo{ID: 10, CreatedAt: now}, dialer: unhealthyD}
+	sStale := &sessionState{info: SessionInfo{ID: 11, EgressV6: "2001:db8:1::1", CreatedAt: now.Add(-35 * time.Minute)}, dialer: staleD}
+	sStale.lastUsed.Store(now.Add(-15 * time.Minute).UnixNano())
+	sStandby := &sessionState{info: SessionInfo{ID: 12, EgressV6: "2001:db8:2::1", CreatedAt: now}, dialer: freshStandbyD}
+
+	p.mu.Lock()
+	p.minActive = 1
+	p.standbyTarget = 0
+	p.active = []*sessionState{sUnhealthy, sStale}
+	p.standby = []*sessionState{sStandby}
+	p.mu.Unlock()
+
+	p.maintainOnce()
+
+	p.mu.Lock()
+	active := append([]*sessionState(nil), p.active...)
+	standbyLen := len(p.standby)
+	p.mu.Unlock()
+
+	if len(active) != 1 || active[0] != sStandby {
+		t.Fatalf("active = %+v, want [sStandby(id=12)]", active)
+	}
+	if standbyLen != 0 {
+		t.Fatalf("standby len = %d, want 0", standbyLen)
+	}
+	if !unhealthyD.closed.Load() || !staleD.closed.Load() {
+		t.Fatalf("expected unhealthy and stale dialers closed: unhealthy=%v stale=%v", unhealthyD.closed.Load(), staleD.closed.Load())
+	}
+}
+
+func TestHandleWakeFlushesIdleAndStandby(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	dIdle := &fakeDialer{ep: "idle"}
+	dBusy := &fakeDialer{ep: "busy"}
+	dStandby := &fakeDialer{ep: "sb"}
+
+	sIdle := &sessionState{info: SessionInfo{ID: 20}, dialer: dIdle}
+	sBusy := &sessionState{info: SessionInfo{ID: 21}, dialer: dBusy}
+	sBusy.refs.Store(1)
+	sStandby := &sessionState{info: SessionInfo{ID: 22}, dialer: dStandby}
+
+	p.mu.Lock()
+	p.active = []*sessionState{sIdle, sBusy}
+	p.standby = []*sessionState{sStandby}
+	p.mu.Unlock()
+
+	p.handleWake()
+
+	p.mu.Lock()
+	active := append([]*sessionState(nil), p.active...)
+	standbyLen := len(p.standby)
+	p.mu.Unlock()
+
+	if len(active) != 1 || active[0] != sBusy {
+		t.Fatalf("active = %+v, want only busy session sBusy", active)
+	}
+	if standbyLen != 0 {
+		t.Fatalf("standby len = %d, want 0", standbyLen)
+	}
+	if !dIdle.closed.Load() || !dStandby.closed.Load() || dBusy.closed.Load() {
+		t.Fatalf("unexpected close states: idle=%v standby=%v busy=%v", dIdle.closed.Load(), dStandby.closed.Load(), dBusy.closed.Load())
+	}
+}
