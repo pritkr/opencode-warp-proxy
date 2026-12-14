@@ -277,3 +277,40 @@ await Promise.all(["x-opencode-session", "x-session-id", "x-session-affinity", "
 		}
 	}
 }
+
+func TestPluginTransportFailover(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ocw-f-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	addr := filepath.Join(dir, "c.sock")
+	var calls atomic.Int32
+	srv, err := control.NewServer(addr, control.Config{OnFailover: func(ctx context.Context, key string) (control.RotateResponse, error) {
+		if key != "ses_transport" {
+			t.Errorf("key %q", key)
+		}
+		calls.Add(1)
+		return control.RotateResponse{Rotated: true}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	pluginPath, err := filepath.Abs("../../plugin/trigger.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `
+ import plugin from ` + jsonQuote(pluginPath) + `;
+ const failure={type:"session.execution.failed",data:{sessionID:"ses_transport",error:"ECONNRESET"}};
+ await plugin.setup({session:{prompt(){process.exit(0)}},event:{async *subscribe(){yield failure; yield failure;await new Promise(()=>{});}}});
+ setTimeout(()=>process.exit(1),4000);
+ `
+	cmd := exec.CommandContext(t.Context(), "bun", "-e", script)
+	cmd.Env = append(cmd.Environ(), "OPENCODE_WARP_CONTROL="+addr, "XDG_DATA_HOME="+dir, "TMPDIR="+dir, "TEMP="+dir, "TMP="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil || calls.Load() != 1 {
+		b, _ := os.ReadFile(filepath.Join(dir, "opencode/log/opencode-warp-trigger.log"))
+		t.Fatalf("calls=%d err=%v output=%s log=%s", calls.Load(), err, out, b)
+	}
+}

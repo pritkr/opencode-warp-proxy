@@ -1624,11 +1624,29 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 		default:
 			return nil, fmt.Errorf("unsupported network %q", network)
 		}
-		conn, err := sess.dialTrackedForKey(ctx, addr, key)
+		// Leave time for a warm alternative when the first path blackholes.
+		first := ctx
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 4*time.Second {
+			p.mu.Lock()
+			warm := false
+			for _, a := range p.active {
+				if a != sess && usable(a) && !p.isSessionCooledLocked(a, time.Now()) {
+					warm = true
+					break
+				}
+			}
+			p.mu.Unlock()
+			if warm {
+				var cancel context.CancelFunc
+				first, cancel = context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+			}
+		}
+		conn, err := sess.dialTrackedForKey(first, addr, key)
 		if err == nil {
 			return conn, nil
 		}
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errClosed) || isLocalTargetDNSError(err, addr) {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || isLocalTargetDNSError(err, addr) {
 			return nil, err
 		}
 		recMu.Lock()
@@ -1639,9 +1657,36 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 		p.mu.Lock()
 		closed := p.closed
 		stillActive := p.isActiveLocked(sess)
+		// Only CONNECT establishment is retried. No application bytes have been sent.
+		var alt *sessionState
+		if !closed {
+			if b, ok := p.bindings[key]; ok && b.sess != sess && p.isActiveLocked(b.sess) {
+				alt = b.sess
+			} else {
+				alt = p.pickLeastBoundActiveLocked(sess, time.Now())
+			}
+			if alt != nil {
+				alt.refs.Add(1)
+				alt.lastUsed.Store(time.Now().UnixNano())
+			}
+		}
 		p.mu.Unlock()
 		if closed {
 			return nil, err
+		}
+		if alt != nil {
+			c, e := alt.dialTrackedForKey(ctx, addr, key)
+			if e != nil {
+				alt.release(p)
+				return nil, e
+			}
+			p.mu.Lock()
+			if b, ok := p.bindings[key]; ok && b.sess == sess && p.isActiveLocked(alt) {
+				p.setBindingLocked(key, alt, time.Now())
+			}
+			p.mu.Unlock()
+			recovered = append(recovered, alt)
+			return c, nil
 		}
 		if stillActive {
 			if _, _, rerr := p.rotateSlot(ctx, sess, key, false); rerr != nil {
@@ -1688,8 +1733,14 @@ func (p *Pool) RotateKey(ctx context.Context, key string) (SessionInfo, bool, er
 	return p.rotateKey(ctx, key, true)
 }
 
-// FailoverKey rotates away from a stalled or broken session for key after a
-// pre-response dial failure without burning IPv6 or colo quota cooldowns.
+// RecoverTransport handles a broken stream without applying quota cooldowns.
+func (p *Pool) RecoverTransport(ctx context.Context, key string) (SessionInfo, bool, error) {
+	if key == "" {
+		return SessionInfo{}, false, fmt.Errorf("session key required")
+	}
+	return p.rotateKey(ctx, key, false)
+}
+
 func (p *Pool) FailoverKey(ctx context.Context, key string) {
 	_, _, _ = p.rotateKey(ctx, key, false)
 }

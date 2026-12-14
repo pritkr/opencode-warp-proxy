@@ -47,7 +47,7 @@ Set `OPENCODE_WARP_NO_UPSTREAMS=1` to ignore `OPENCODE_WARP_UPSTREAMS` and the c
 
 ### 3. Optional recovery plugin
 
-Run `opencode-warp plugin install` and restart OpenCode. The plugin preserves session identity and schedules bounded continuations for transient network failures. OpenCode handles provider retry windows. Usage denials stop automatic continuation. Manual rotation remains available.
+Run `opencode-warp plugin install` and restart OpenCode. The plugin preserves session identity and schedules bounded continuations for transient network failures. Transport failures request per-session failover before continuation. OpenCode handles native retries. After a failed request the plugin retries temporary rate limits up to three times, respecting Retry-After. Free usage exhaustion without a provider retry window stops continuation. Manual rotation remains available.
 
 ## Verify
 

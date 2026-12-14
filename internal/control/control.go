@@ -112,6 +112,7 @@ type Config struct {
 
 	OnStatus    func() Status
 	OnRotate    func(ctx context.Context) (RotateResponse, error)
+	OnFailover  func(ctx context.Context, key string) (RotateResponse, error)
 	OnRotateKey func(ctx context.Context, key string) (RotateResponse, error)
 	OnStop      func()
 	OnFailure   func(error)
@@ -197,6 +198,7 @@ func NewServer(addr string, cfg Config) (*Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/rotate", s.handleRotate)
+	mux.HandleFunc("/failover", s.handleRotate)
 	mux.HandleFunc("/stop", s.handleStop)
 
 	s.http = &http.Server{
@@ -292,6 +294,11 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	failover := r.URL.Path == "/failover"
+	if failover && (reqBody.Key == "" || s.cfg.OnFailover == nil) {
+		http.Error(w, "session failover unavailable", http.StatusBadRequest)
+		return
+	}
 	debounceKey := reqBody.Key
 	if debounceKey == "" {
 		debounceKey = "_global"
@@ -322,7 +329,9 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 				err = fmt.Errorf("rotate panic: %v", rec)
 			}
 		}()
-		if s.cfg.OnRotateKey != nil {
+		if failover {
+			resp, err = s.cfg.OnFailover(r.Context(), reqBody.Key)
+		} else if s.cfg.OnRotateKey != nil {
 			resp, err = s.cfg.OnRotateKey(r.Context(), reqBody.Key)
 		} else if s.cfg.OnRotate != nil {
 			resp, err = s.cfg.OnRotate(r.Context())

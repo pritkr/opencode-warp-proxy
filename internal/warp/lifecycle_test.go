@@ -126,3 +126,33 @@ func TestJoinedRotationSurvivesLeaderCancel(t *testing.T) {
 		t.Fatalf("stale event moved healthy generation %+v %v", info, err)
 	}
 }
+
+func TestWarmDialRecoveryAvoidsColdRotation(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer p.Close()
+	a := poolWithCurrent(t, p)
+	b, err := p.createSessionLocked(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.active = append(p.active, b)
+	p.setBindingLocked("first", a, time.Now())
+	p.setBindingLocked("sibling", a, time.Now())
+	a.dialer.(*fakeDialer).failNext.Store(1)
+	dial, release, err := p.AcquireFor(t.Context(), "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	conn, err := dial(ctx, "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if p.bindings["first"].sess != b || p.bindings["sibling"].sess != a || a.draining.Load() || len(ff.snapshot()) != 2 {
+		t.Fatal("warm failover disturbed other routes")
+	}
+}

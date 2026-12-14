@@ -450,6 +450,13 @@ func newPoolControlServer(ctrlAddr, listenAddr string, pool *warp.Pool, out *os.
 			st.Connecting = metrics.Connecting
 			return st
 		},
+		OnFailover: func(ctx context.Context, key string) (control.RotateResponse, error) {
+			info, debounced, err := pool.RecoverTransport(ctx, key)
+			if err != nil {
+				return control.RotateResponse{}, err
+			}
+			return control.RotateResponse{Rotated: !debounced, Debounced: debounced, SessionID: strconv.FormatUint(info.ID, 10)}, nil
+		},
 		OnRotateKey: func(rctx context.Context, key string) (control.RotateResponse, error) {
 			info, debounced, err := pool.RotateKey(rctx, key)
 			if err != nil {

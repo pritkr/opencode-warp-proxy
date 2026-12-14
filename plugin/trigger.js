@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|used today's free messages|Upgrade to OpenCode Go|provider\.free-limit|not available in your country|Too Many Requests|QuotaExceeded|\b429\b/i;
+const TERMINAL_RE = /FreeUsageLimitError|Free usage limit reached|used today's free messages|Upgrade to OpenCode Go|provider\.free-limit|not available in your country|insufficient_quota/i;
+const RATE_RE = /Too Many Requests|QuotaExceeded|\b429\b|retry-after|retryAfterMs|rate.limit/i;
 const TRANSIENT_RE = /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_PROXY_TUNNEL|502 Bad Gateway|Endpoint is unavailable|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
 const RESUME_COOLDOWN_MS = 500;
 const MAX_CONSECUTIVE_RESUMES = 3;
@@ -151,7 +152,44 @@ function claimResumeSlot(sessionID, now) {
   }
 }
 
+function retryDelay(error) {
+  let delay = 0;
+  for (const source of [error, error?.data, error?.response, error?.cause]) {
+    if (!source) continue;
+    const ms = Number(source.retryAfterMs);
+    if (Number.isFinite(ms)) delay = Math.max(delay, ms);
+    const headers = source.responseHeaders ?? source.headers ?? source;
+    const raw = readHeaderValue(headers, "retry-after");
+    if (!raw) continue;
+    const wait = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+    if (Number.isFinite(wait)) delay = Math.max(delay, wait);
+  }
+  return delay;
+}
+
+// Only the daemon that owns this session can replace its broken transport.
+async function failover(key, signal) {
+  const file = process.env.OPENCODE_WARP_CONTROL || (process.platform === "win32"
+    ? path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "opencode-warp", "control.json")
+    : "/tmp/opencode-warp-" + process.getuid() + ".sock");
+  const options = { method: "POST", signal, body: JSON.stringify({ key }),
+    headers: { "Content-Type": "application/json" }, proxy: null };
+  let url = "http://localhost/failover";
+  if (fs.statSync(file).isSocket()) options.unix = file;
+  else {
+    const { addr, token } = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(addr) || !token) throw Error("invalid control address");
+    url = "http://" + addr + "/failover";
+    options.headers.Authorization = "Bearer " + token;
+  }
+  const res = await ORIG_FETCH(url, options);
+  const reply = await res.json();
+  if (!res.ok || (!reply.rotated && !reply.debounced)) throw Error("failover unavailable");
+  return reply.rotated ? "rotated" : "debounced";
+}
+
 function cancelPending(state) {
+  state.controller?.abort();
   if (state.timer != null) clearTimeout(state.timer);
   state.timer = null;
 }
@@ -185,7 +223,10 @@ function handleEvent(ev, ctx) {
     const next = remember(sid, executionID);
     // A continuation can itself start another execution. Carry its budget
     // forward until success, even when the execution ID changes.
-    if (next && state?.count && !state.stopped) next.count = state.count;
+    if (next && state && !state.stopped) {
+      next.count = state.count;
+      next.retryAt = state.retryAt;
+    }
     return;
   }
   if (executionID && state?.executionID && executionID !== state.executionID) return;
@@ -205,9 +246,9 @@ function handleEvent(ev, ctx) {
   if (!retrying && type !== "session.execution.failed" && type !== "session.error") return;
   const error = payload.error ?? payload.status ?? payload;
   const message = [error?.name, error?.message, JSON.stringify(payload)].join(" ");
-  if (QUOTA_RE.test(message) || /retry-after|retryAfterMs|rate.limit|insufficient_quota/i.test(message)) {
-    // OpenCode owns provider retries and Retry-After. Never turn an entitlement
-    // refusal into a network failover or a synthetic user prompt.
+  const wait = Math.max(retryDelay(error), retryDelay(payload));
+  const rateLimited = wait > 0 || RATE_RE.test(message);
+  if (TERMINAL_RE.test(message) && (!wait || /not available in your country|Upgrade to OpenCode Go|insufficient_quota/i.test(message))) {
     state ??= remember(sid, executionID);
     if (state && !state.stopped) {
       cancelPending(state);
@@ -216,34 +257,58 @@ function handleEvent(ev, ctx) {
     }
     return;
   }
+  if (!rateLimited && !retrying && !TRANSIENT_RE.test(message)) return;
+  state ??= remember(sid, executionID);
+  if (!state || state.stopped) return;
+  if (rateLimited) {
+    state.retryAt = Math.max(state.retryAt || 0, Date.now() + wait);
+    if (state.timer != null && !state.rateTimer) cancelPending(state);
+  }
+  // Native retries own the request until OpenCode reports a failure.
   if (retrying) {
-    if (state) cancelPending(state);
+    cancelPending(state);
     return;
   }
-  if (!ctx.session?.prompt || !TRANSIENT_RE.test(message)) return;
-  state ??= remember(sid, executionID);
-  if (!state || state.stopped || state.sending || state.timer != null) return;
+  if (!ctx.session?.prompt || state.sending || state.timer != null) return;
   if (state.count >= MAX_CONSECUTIVE_RESUMES) {
     state.stopped = true;
     auditLog(`resume_stop sid=${sid} reason=budget`);
     return;
   }
 
-  const delay = 1000 * 2 ** state.count + Math.floor(Math.random() * 250);
-  state.timer = setTimeout(async () => {
+  state.rateTimer = rateLimited || state.retryAt > Date.now();
+  // Coalesce duplicate events for one tick. Back off only after the first transport failure.
+  const backoff = state.rateTimer ? 5000 * 2 ** state.count : [0, 500, 2000][state.count];
+  const delay = Math.max((state.retryAt || 0) - Date.now(), backoff) + Math.floor(Math.random() * 50);
+  auditLog(`retry_scheduled sid=${sid} delay_ms=${delay} reason=${state.rateTimer ? "rate_limit" : "transport"}`);
+  const resume = async () => {
+    if (state.stopped || SHARED.resumeState.get(sid) !== state) return;
+    const remaining = state.retryAt - Date.now();
+    if (remaining > 0) { state.timer = setTimeout(resume, Math.min(remaining, 2147483647)); return; }
     state.timer = null;
     if (SHARED.resumeState.get(sid) !== state || state.stopped || !claimResumeSlot(sid, Date.now())) return;
     state.sending = true;
     state.count++;
-    auditLog(`resume_send sid=${sid} attempt=${state.count} kind=transient`);
+    const controller = state.controller = new AbortController();
     try {
+      if (!state.rateTimer) {
+        try {
+          const outcome = await failover(sid, AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]));
+          auditLog(`failover sid=${sid} outcome=${outcome}`);
+        } catch (err) {
+          auditLog(`failover_err sid=${sid} err=${err?.message || err}`);
+        }
+      }
+      if (controller.signal.aborted || state.stopped || SHARED.resumeState.get(sid) !== state) return;
+      auditLog(`resume_send sid=${sid} attempt=${state.count} kind=${state.rateTimer ? "rate_limit" : "transient"}`);
       await ctx.session.prompt({ sessionID: sid, text: "Continue where you left off.", resume: true });
     } catch (err) {
       auditLog(`resume_err sid=${sid} err=${err?.message || err}`);
     } finally {
       state.sending = false;
     }
-  }, delay);
+  };
+  state.timer = setTimeout(resume, Math.min(delay, 2147483647));
 }
 
 function dispatch(ev, ctx) {

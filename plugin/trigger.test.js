@@ -8,7 +8,14 @@ const original = { fetch, setTimeout, clearTimeout };
 const env = { ...process.env };
 process.env.HTTPS_PROXY = "http://127.0.0.1:8118";
 process.env.XDG_DATA_HOME = process.env.TMPDIR = process.env.TMP = process.env.TEMP = dir;
-globalThis.fetch = async (_, init) => init;
+const recoveries = [];
+process.env.OPENCODE_WARP_CONTROL = join(dir,"control.json");
+await Bun.write(process.env.OPENCODE_WARP_CONTROL, JSON.stringify({addr:"127.0.0.1:8118",token:"test"}));
+globalThis.fetch = async (url, init) => {
+ if (!String(url).endsWith("/failover")) return init;
+ recoveries.push(JSON.parse(init.body).key);
+ return Response.json({rotated:true});
+};
 const { default: plugin } = await import("./trigger.js");
 const timers = new Map();
 const prompts = [];
@@ -30,7 +37,7 @@ globalThis.clearTimeout = fn => timers.delete(fn);
 
 afterAll(() => {
   Object.assign(globalThis, original);
-  for (const key of ["HTTPS_PROXY", "XDG_DATA_HOME", "TMPDIR", "TMP", "TEMP"]) {
+  for (const key of ["OPENCODE_WARP_CONTROL","HTTPS_PROXY", "XDG_DATA_HOME", "TMPDIR", "TMP", "TEMP"]) {
     if (env[key] === undefined) delete process.env[key];
     else process.env[key] = env[key];
   }
@@ -66,7 +73,7 @@ test("proxy uses each session header while leaving project identity unchanged", 
 });
 
 test("provider restrictions cancel pending retries and never inject prompts", async () => {
-  for (const err of ["FreeUsageLimitError", "Free usage limit reached", { statusCode: 429 }, { "Retry-After": 120 }]) {
+  for (const err of ["FreeUsageLimitError", "Free usage limit reached", "insufficient_quota"]) {
     const sid = "limit" + JSON.stringify(err);
     await event(sid);
     await event(sid, "session.execution.failed", err);
@@ -95,9 +102,11 @@ test("100 parallel sessions schedule one prompt each across duplicate failures a
     await event("parallel" + i, "session.idle");
   }
   expect(timers.size).toBe(100);
+  expect(Math.max(...timers.values())).toBeLessThan(50);
   await flush();
   expect(prompts.length).toBe(100);
   expect(new Set(prompts).size).toBe(100);
+  expect(new Set(recoveries).size).toBe(100);
 });
 
 test("retry budget survives continuation starts and idle events", async () => {
@@ -116,4 +125,27 @@ test("retry budget survives continuation starts and idle events", async () => {
   } finally {
     Date.now = now;
   }
+});
+
+test("rate limits honor extended retry windows without changing routes", async () => {
+  const now = Date.now;
+  let clock = now();
+  Date.now = () => clock;
+  try {
+    for (const sid of ["limited", "reset"]) {
+      await event(sid, "session.execution.failed", {
+        message: sid === "limited" ? "429 Too Many Requests" : "FreeUsageLimitError",
+        responseHeaders: { "Retry-After": "30" },
+      });
+      expect([...timers.values()][0]).toBeGreaterThanOrEqual(30000);
+      await event(sid, "session.error", { retryAfterMs: 60000 });
+      clock += 31000;
+      await flush();
+      expect(prompts).not.toContain(sid);
+      clock += 30000;
+      await flush();
+      expect(prompts.filter(id => id === sid)).toHaveLength(1);
+      expect(recoveries).not.toContain(sid);
+    }
+  } finally { Date.now = now; }
 });
