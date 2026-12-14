@@ -49,7 +49,7 @@ func newControlFileClient(addr string) (*http.Client, string, string, error) {
 	}
 	return &http.Client{
 		Timeout:   clientTimeout,
-		Transport: &http.Transport{Proxy: nil},
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
 	}, "http://" + info.Addr, info.Token, nil
 }
 

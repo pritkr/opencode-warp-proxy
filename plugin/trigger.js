@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 
 const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|provider\.free-limit|not available in your country|Too Many Requests|QuotaExceeded|\b(?:status(?:Code)?["']?\s*[:=]\s*|HTTP[/\s\d.]*)429\b/i;
-const TRANSIENT_RE = /ECONNRESET|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
+const TRANSIENT_RE = /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_PROXY_TUNNEL|502 Bad Gateway|Endpoint is unavailable|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
+const PROXY_502_RE = /ERR_PROXY_TUNNEL|502 Bad Gateway/i;
 const DEBOUNCE_MS = 250;
 const RESUME_COOLDOWN_MS = 500;
 const MAX_CONSECUTIVE_RESUMES = 5;
@@ -13,6 +14,8 @@ const RECENT_ROTATE_MS = 3000;
 
 const SHARED = (globalThis.__opencodeWarpTrigger ??= {
   salt: crypto.randomBytes(16).toString("hex"),
+  saltByKey: new Map(),
+  origProjectByKey: new Map(),
   lastRotateByKey: new Map(),
   rotatePromises: new Map(),
   resumeState: new Map(),
@@ -127,13 +130,32 @@ function installFetchWrapper() {
 
 installFetchWrapper();
 
-function rotateSalt() {
-  SHARED.salt = crypto.randomBytes(16).toString("hex");
+function rotateSalt(key = "") {
+  const fresh = crypto.randomBytes(16).toString("hex");
+  const saltByKey = (SHARED.saltByKey ??= new Map());
+  if (!key) {
+    SHARED.salt = fresh;
+    saltByKey.clear();
+    return;
+  }
+  if (saltByKey.size >= 1024 && !saltByKey.has(key)) {
+    let victim;
+    for (const k of saltByKey.keys()) {
+      if (!SHARED.rekeyedProjects.has(k)) {
+        victim = k;
+        break;
+      }
+      if (victim === undefined) victim = k;
+    }
+    if (victim !== undefined) saltByKey.delete(victim);
+  }
+  saltByKey.set(key, fresh);
 }
 
 function deriveProjectId(realProjectId, key = "") {
+  const salt = (key && SHARED.saltByKey?.get(key)) || SHARED.salt;
   return crypto
-    .createHmac("sha256", SHARED.salt)
+    .createHmac("sha256", salt)
     .update(`${realProjectId || "default-project"}:${key}`)
     .digest("hex")
     .slice(0, 40);
@@ -251,7 +273,9 @@ async function performRotation(reason, key = "") {
         } catch {}
       }
       if (rotatedOk) {
-        rotateSalt();
+        rotateSalt(key);
+      } else if (debounced && key) {
+        rotateSalt(key);
       }
       if ((rotatedOk || debounced) && key) {
         if (SHARED.rekeyedProjects.size >= 1024) {
@@ -259,6 +283,11 @@ async function performRotation(reason, key = "") {
           if (oldest !== undefined) SHARED.rekeyedProjects.delete(oldest);
         }
         SHARED.rekeyedProjects.add(key);
+      }
+      if (rotatedOk || debounced) {
+        SHARED.lastRotateResult = rotatedOk ? "rotated" : "debounced";
+      } else {
+        SHARED.lastRotateResult = "failed";
       }
       return rotatedOk;
     } catch (e) {
@@ -308,11 +337,11 @@ async function handleEvent(ev, ctx) {
   const sessionID = payload?.sessionID || payload?.session?.id || ev?.durable?.aggregateID;
   const now = Date.now();
   if (isError && ctx.session?.prompt && sessionID) {
-    const st = SHARED.resumeState.get(sessionID) || { count: 0, lastAt: 0, sentAt: 1 };
+    const st = SHARED.resumeState.get(sessionID) || { count: 0, lastAt: 0, sentAt: 1, inFlightSince: 0 };
     if (st.lastAt && now - st.lastAt > 60_000) {
       st.count = 0;
     }
-    const pendingSend = st.sentAt === 0 && now - st.lastAt < 10_000;
+    const pendingSend = Boolean(st.inFlightSince && now - st.inFlightSince < 60_000);
     if (st.count >= MAX_CONSECUTIVE_RESUMES || pendingSend || now - st.lastAt < RESUME_COOLDOWN_MS || !claimResumeSlot(sessionID, now)) {
       auditLog(`resume_skip sid=${sessionID} count=${st.count}`);
       if (isQuota) await performRotation(ev?.type || "event", sessionID);
@@ -320,21 +349,30 @@ async function handleEvent(ev, ctx) {
     }
     // Claim synchronously before awaiting rotation so concurrent events cannot double-fire.
     const nextAttempt = st.count + 1;
-    const entry = { count: nextAttempt, lastAt: now, sentAt: 0 };
+    const entry = { count: nextAttempt, lastAt: now, sentAt: 0, inFlightSince: now };
     if (SHARED.resumeState.size >= 1024) {
-      const oldest = SHARED.resumeState.keys().next().value;
-      if (oldest !== undefined) SHARED.resumeState.delete(oldest);
+      for (const [k, v] of SHARED.resumeState) {
+        if (!v?.inFlightSince || now - v.inFlightSince >= 60_000) {
+          SHARED.resumeState.delete(k);
+          break;
+        }
+      }
     }
     SHARED.resumeState.set(sessionID, entry);
-    if (isQuota) {
+    const isProxy502 = !isQuota && PROXY_502_RE.test(rawPayload);
+    if (isQuota || isProxy502) {
       const retryTs = SHARED.retryRotated.get(sessionID) || 0;
-      const inFlight = SHARED.rotatePromises.get(sessionID);
-      if (inFlight) {
-        // A retry-hook rotation for this session is already running: wait
+      const inFlightList = [
+        SHARED.rotatePromises.get(sessionID),
+        SHARED.rotatePromises.get("_global"),
+      ].filter(Boolean);
+      if (inFlightList.length > 0) {
+        // A retry-hook or global rotation is already running: wait
         // for that tunnel instead of resuming onto the old egress.
-        if (!(await inFlight)) await new Promise((r) => setTimeout(r, 500));
+        const results = await Promise.all(inFlightList);
+        if (!results.some(Boolean)) await new Promise((r) => setTimeout(r, 500));
       } else if (!retryTs || now - retryTs > RECENT_ROTATE_MS) {
-        const rotated = await performRotation(ev?.type || "event", sessionID);
+        const rotated = await performRotation(isProxy502 ? "transient:proxy" : (ev?.type || "event"), sessionID);
         if (!rotated) {
           // Another session just rotated; wait briefly for its new tunnel instead of rotating off it.
           await new Promise((r) => setTimeout(r, 500));
@@ -342,15 +380,27 @@ async function handleEvent(ev, ctx) {
       }
     }
     entry.lastAt = Date.now();
-    auditLog(`resume_send sid=${sessionID} attempt=${nextAttempt} kind=${isQuota ? "quota" : "econnreset"}`);
+    const delayMs = isQuota ? 100 : Math.min(8000, 1000 * (2 ** Math.max(0, nextAttempt - 1)));
+    auditLog(`resume_send sid=${sessionID} attempt=${nextAttempt} kind=${isQuota ? "quota" : (isProxy502 ? "proxy502" : "transient")}`);
     setTimeout(() => {
-      entry.sentAt = Date.now();
-      ctx.session.prompt({
-        sessionID,
-        text: "Continue where you left off.",
-        resume: true,
-      }).catch((e) => auditLog(`resume_err sid=${sessionID} err=${e?.message || e}`));
-    }, 100);
+      try {
+        entry.sentAt = Date.now();
+        Promise.resolve(
+          ctx.session.prompt({
+            sessionID,
+            text: "Continue where you left off.",
+            resume: true,
+          })
+        )
+          .catch((e) => auditLog(`resume_err sid=${sessionID} err=${e?.message || e}`))
+          .finally(() => {
+            entry.inFlightSince = 0;
+          });
+      } catch (e) {
+        entry.inFlightSince = 0;
+        auditLog(`resume_err sid=${sessionID} err=${e?.message || e}`);
+      }
+    }, delayMs);
   } else if (isQuota) {
     await performRotation(ev?.type || "event", sessionID || "");
   }
@@ -378,14 +428,24 @@ export default {
           const proj = readHeaderValue(headers, "x-opencode-project");
           const rekeyKey = sid || proj;
           if (!rekeyKey || !SHARED.rekeyedProjects.has(rekeyKey) || !proj) return;
-          setHeaderValue(headers, "x-opencode-project", deriveProjectId(proj, rekeyKey));
+          const origMap = (SHARED.origProjectByKey ??= new Map());
+          let origProj = origMap.get(rekeyKey);
+          if (!origProj) {
+            origProj = proj;
+            if (origMap.size >= 1024) {
+              const oldest = origMap.keys().next().value;
+              if (oldest !== undefined) origMap.delete(oldest);
+            }
+            origMap.set(rekeyKey, origProj);
+          }
+          setHeaderValue(headers, "x-opencode-project", deriveProjectId(origProj, rekeyKey));
         });
 
         await ctx.session.hook("retry", async (event) => {
           if (!QUOTA_RE.test(JSON.stringify(event?.error || event))) return;
           const sid = event?.sessionID || event?.session?.id || "";
           const ok = await performRotation("hook:retry", sid);
-          if (ok && sid) {
+          if ((ok || SHARED.lastRotateResult === "debounced") && sid) {
             if (SHARED.retryRotated.size >= 1024) {
               const oldest = SHARED.retryRotated.keys().next().value;
               if (oldest !== undefined) SHARED.retryRotated.delete(oldest);

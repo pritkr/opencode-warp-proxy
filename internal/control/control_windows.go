@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+
+	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
 )
 
 const defaultControlFilename = "control.json"
@@ -43,32 +45,9 @@ func listenControl(addr string) (net.Listener, string, func(), error) {
 		return nil, "", nil, fmt.Errorf("marshal control info: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(addr), ".control-*.tmp")
-	if err != nil {
-		_ = ln.Close()
-		return nil, "", nil, fmt.Errorf("create temp control file: %w", err)
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+	if err := atomicfile.WriteFile(addr, payload, 0o600); err != nil {
 		_ = ln.Close()
 		return nil, "", nil, fmt.Errorf("write control file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		_ = ln.Close()
-		return nil, "", nil, fmt.Errorf("close control file: %w", err)
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		_ = ln.Close()
-		return nil, "", nil, fmt.Errorf("chmod control file: %w", err)
-	}
-	if err := os.Rename(tmpName, addr); err != nil {
-		_ = os.Remove(tmpName)
-		_ = ln.Close()
-		return nil, "", nil, fmt.Errorf("rename control file: %w", err)
 	}
 
 	cleanup := func() {

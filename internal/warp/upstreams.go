@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Diniboy1123/usque/api"
+	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
 	"golang.org/x/net/proxy"
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
@@ -126,44 +127,12 @@ func LoadUpstreamFileOnly(upstreamsFile string) []string {
 
 // PruneUpstreamsFile atomically writes verified proxies back to path.
 func PruneUpstreamsFile(path string, verified []FilteredUpstream) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	var sb strings.Builder
 	sb.WriteString("# Curated by opencode-warp check-upstreams --prune\n")
 	for _, u := range verified {
 		fmt.Fprintf(&sb, "%s # colo=%s rtt=%dms ip=%s\n", u.RawURL, u.Colo, u.RTT.Milliseconds(), u.ProxyEgress)
 	}
-	f, err := os.CreateTemp(dir, ".upstreams-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(0o600); err != nil {
-		return err
-	}
-	if _, err := f.WriteString(sb.String()); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return atomicfile.WriteFile(path, []byte(sb.String()), 0o600)
 }
 
 type tcpDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -405,6 +374,7 @@ type chainedWarpDialer struct {
 	tnet   *netstack.Net
 	cancel context.CancelFunc
 	dev    interface{ Close() error }
+	doneCh chan struct{}
 }
 
 func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity, ep *net.TCPAddr, proxyURL string) (sessionDialer, error) {
@@ -430,29 +400,43 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 
 	tctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	var readyOnce sync.Once
-	go api.MaintainTunnel(tctx, api.MaintainTunnelConfig{
-		TLSConfig:       tlsCfg,
-		Endpoint:        ep,
-		UseHTTP2:        true,
-		DialContext:     api.DialContextFunc(dialTCP),
-		MTU:             1280,
-		AlwaysReconnect: true,
-		ReconnectDelay:  2 * time.Second,
-		KeepalivePeriod: 30 * time.Second,
-		Device:          api.NewNetstackAdapter(tunDev),
-		OnReady: func() {
-			readyOnce.Do(func() { close(readyCh) })
-		},
-	})
+	go func() {
+		defer close(doneCh)
+		api.MaintainTunnel(tctx, api.MaintainTunnelConfig{
+			TLSConfig:       tlsCfg,
+			Endpoint:        ep,
+			UseHTTP2:        true,
+			DialContext:     api.DialContextFunc(dialTCP),
+			MTU:             1280,
+			AlwaysReconnect: true,
+			ReconnectDelay:  2 * time.Second,
+			KeepalivePeriod: 30 * time.Second,
+			Device:          api.NewNetstackAdapter(tunDev),
+			OnReady: func() {
+				readyOnce.Do(func() { close(readyCh) })
+			},
+		})
+	}()
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	waitDur := 8 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) - 4*time.Second; rem > 2*time.Second && rem < waitDur {
+			waitDur = rem
+		}
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, waitDur)
 	defer waitCancel()
 	select {
 	case <-readyCh:
-		return &chainedWarpDialer{tnet: tnet, cancel: cancel, dev: tunDev}, nil
+		return &chainedWarpDialer{tnet: tnet, cancel: cancel, dev: tunDev, doneCh: doneCh}, nil
 	case <-waitCtx.Done():
 		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(250 * time.Millisecond):
+		}
 		_ = tunDev.Close()
 		return nil, fmt.Errorf("chained %s tunnel timeout: %w", label, waitCtx.Err())
 	}
@@ -464,6 +448,12 @@ func (c *chainedWarpDialer) DialContext(ctx context.Context, target string) (net
 
 func (c *chainedWarpDialer) Close() error {
 	c.cancel()
+	if c.doneCh != nil {
+		select {
+		case <-c.doneCh:
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 	return c.dev.Close()
 }
 

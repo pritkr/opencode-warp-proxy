@@ -94,14 +94,31 @@ func watchSignals(ctx context.Context, cmd *exec.Cmd, usePGID bool) func() {
 
 	go func() {
 		defer close(exited)
+		interrupts := 0
 		for {
 			select {
 			case <-done:
 				return
 			case sig := <-sigCh:
-				if sig == syscall.SIGINT && !usePGID {
-					// Foreground TTY group already receives SIGINT from the kernel.
-					continue
+				if sig == syscall.SIGINT {
+					interrupts++
+					if !usePGID && interrupts == 1 {
+						// Foreground TTY group already receives SIGINT from the kernel.
+						continue
+					}
+					if interrupts >= 2 {
+						signalChild(cmd, usePGID, syscall.SIGTERM)
+						timer := time.NewTimer(killGracePeriod)
+						select {
+						case <-done:
+							timer.Stop()
+							return
+						case <-timer.C:
+							signalChild(cmd, usePGID, syscall.SIGKILL)
+							<-done
+							return
+						}
+					}
 				}
 				if s, ok := sig.(syscall.Signal); ok {
 					signalChild(cmd, usePGID, s)

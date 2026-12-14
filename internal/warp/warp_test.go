@@ -829,3 +829,119 @@ func TestActiveV6CooldownsSweepsExpired(t *testing.T) {
 		t.Fatal("expected expired v6 cooldown to be deleted during scan")
 	}
 }
+
+func TestRotateKeyKeepsZeroRefKeyedSlot(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2", "192.0.2.3")
+	defer func() { _ = p.Close() }()
+
+	s1 := poolWithCurrent(t, p)
+	ctx := context.Background()
+	if err := p.lockCreate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := p.createSessionLocked(ctx)
+	p.unlockCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.active = append(p.active, s2)
+	p.setBindingLocked("ses-A", s1, time.Now())
+	s2.refs.Store(2) // Innocent active agent B has open tunnels on s2.
+	p.mu.Unlock()
+
+	info, debounced, err := p.RotateKey(ctx, "ses-A")
+	if err != nil || debounced {
+		t.Fatalf("RotateKey = (%+v, %v, %v), want rotated", info, debounced, err)
+	}
+
+	p.mu.Lock()
+	s2StillActive := p.isActiveLocked(s2)
+	s1StillActive := p.isActiveLocked(s1)
+	p.mu.Unlock()
+	if !s2StillActive {
+		t.Fatal("expected innocent slot s2 to remain active")
+	}
+	if s1StillActive {
+		t.Fatal("expected zero-ref keyed slot s1 to be rotated out")
+	}
+}
+
+func TestRotateKeyBusiestPrecedencePrefersLocal(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+	localSlot := poolWithCurrent(t, p)
+	if err := p.lockCreate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	upSlot, err := p.createSessionLocked(ctx)
+	p.unlockCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	upSlot.upstream = "socks5://127.0.0.1:1080"
+	upSlot.refs.Store(5)
+	localSlot.refs.Store(1)
+	// Put upSlot first so naive loop precedence would keep it or overwrite localSlot.
+	p.active = []*sessionState{upSlot, localSlot}
+	p.mu.Unlock()
+
+	if _, _, err := p.RotateKey(ctx, ""); err != nil {
+		t.Fatalf("RotateKey: %v", err)
+	}
+
+	p.mu.Lock()
+	upStillActive := p.isActiveLocked(upSlot)
+	localStillActive := p.isActiveLocked(localSlot)
+	p.mu.Unlock()
+	if !upStillActive {
+		t.Fatal("expected upstream slot to remain active when local slot has refs > 0")
+	}
+	if localStillActive {
+		t.Fatal("expected local slot to be rotated ahead of upstream slot")
+	}
+}
+
+func TestPickLeastLoadedHonorsUpstreamAndColoCooldowns(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 1, Colo: "SIN"}, epColo: "SIN", upstream: "socks5://1.1.1.1:1080"}
+	s2 := &sessionState{info: SessionInfo{ID: 2, Colo: "ICN"}, epColo: "ICN", upstream: "socks5://2.2.2.2:1080"}
+	s2.refs.Store(3)
+
+	p.mu.Lock()
+	p.active = []*sessionState{s1, s2}
+	p.coolLocked("up:"+s1.upstream, time.Minute, time.Now())
+	got := p.pickLeastLoadedLocked()
+	p.mu.Unlock()
+
+	if got != s2 {
+		t.Fatalf("pickLeastLoadedLocked = %+v, want non-cooled s2", got)
+	}
+}
+
+func TestPickLocalEndpointCyclesWhenAllCooled(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+
+	now := time.Now()
+	p.mu.Lock()
+	for _, ep := range p.endpoints {
+		p.coolLocked("ep:"+ep.label, time.Minute, now)
+	}
+	first := p.pickLocalEndpointLocked(now)
+	second := p.pickLocalEndpointLocked(now)
+	p.mu.Unlock()
+
+	if first.label == second.label {
+		t.Fatalf("expected all-cooled fallback to cycle endpoints, got %q twice", first.label)
+	}
+}

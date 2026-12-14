@@ -24,7 +24,7 @@ import (
 // DefaultAddr is the loopback listen address used when none is configured.
 const DefaultAddr = "127.0.0.1:8118"
 
-const defaultDialTimeout = 5 * time.Second
+const defaultDialTimeout = 8 * time.Second
 
 // DialFunc dials host:port through a pooled session.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -329,8 +329,12 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 		}
 		return s.pool.Acquire(acqCtx)
 	}
-	for attempt := range 2 {
-		acqCtx, acqCancel := context.WithTimeout(ctx, timeout)
+	acqTimeout := timeout
+	if acqTimeout < 12*time.Second && s.dialTimeout <= 0 {
+		acqTimeout = 12 * time.Second
+	}
+	for attempt := range 3 {
+		acqCtx, acqCancel := context.WithTimeout(ctx, acqTimeout)
 		dial, release, err := acquire(acqCtx)
 		acqCancel()
 		if err != nil {
@@ -348,46 +352,58 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 		}()
 		timer := time.NewTimer(timeout)
 		var conn net.Conn
+		timedOut := false
 		select {
 		case res := <-ch:
 			timer.Stop()
 			conn, err = res.conn, res.err
 		case <-timer.C:
+			timedOut = true
 			dialCancel()
-			go func() {
+			go func(rel func()) {
+				defer func() {
+					_ = recover()
+					rel()
+				}()
 				if res := <-ch; res.conn != nil {
 					_ = res.conn.Close()
 				}
-			}()
+			}(release)
 			err = fmt.Errorf("proxy dial timeout after %s", timeout)
 		case <-ctx.Done():
+			timedOut = true
 			timer.Stop()
 			dialCancel()
-			go func() {
+			go func(rel func()) {
+				defer func() {
+					_ = recover()
+					rel()
+				}()
 				if res := <-ch; res.conn != nil {
 					_ = res.conn.Close()
 				}
-			}()
+			}(release)
 			err = ctx.Err()
 		}
 		if err == nil {
-			wrappedRelease := func() {
-				dialCancel()
-				release()
-			}
-			return conn, wrappedRelease, nil
+			dialCancel()
+			return conn, release, nil
 		}
 		dialCancel()
-		if attempt == 0 && ctx.Err() == nil {
+		if attempt < 2 && ctx.Err() == nil {
 			if fp, ok := s.pool.(FailoverPool); ok {
 				failCtx, failCancel := context.WithTimeout(ctx, 15*time.Second)
 				fp.FailoverKey(failCtx, key)
 				failCancel()
-				release()
+				if !timedOut {
+					release()
+				}
 				continue
 			}
 		}
-		release()
+		if !timedOut {
+			release()
+		}
 		return nil, nil, err
 	}
 	return nil, nil, fmt.Errorf("proxy dial failed")

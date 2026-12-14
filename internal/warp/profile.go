@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/Diniboy1123/usque/api"
 	usqueconfig "github.com/Diniboy1123/usque/config"
+	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
 )
 
 // identity is a loaded WARP registration profile with parsed keys.
@@ -148,45 +148,7 @@ func saveProfile(path string, cfg usqueconfig.Config) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-	} else {
-		dir = "."
-	}
-	f, err := os.CreateTemp(dir, ".warp-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return atomicfile.WriteFile(path, data, 0o600)
 }
 
 // parseEndpointIP extracts the bare IP from API endpoint strings such as

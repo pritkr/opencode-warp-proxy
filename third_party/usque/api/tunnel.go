@@ -94,15 +94,18 @@ func (n *NetstackAdapter) ReadPacket(buf []byte) (int, error) {
 	return (*sizesPtr)[0], nil
 }
 
-func (n *NetstackAdapter) WritePacket(pkt []byte) error {
+func (n *NetstackAdapter) WritePacket(pkt []byte) (err error) {
 	packetBufsPtr := n.tunnelBufPool.Get().(*[][]byte)
 	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("netstack write closed: %v", r)
+		}
 		(*packetBufsPtr)[0] = nil
 		n.tunnelBufPool.Put(packetBufsPtr)
 	}()
 
 	(*packetBufsPtr)[0] = pkt
-	_, err := n.dev.Write(*packetBufsPtr, 0)
+	_, err = n.dev.Write(*packetBufsPtr, 0)
 	return err
 }
 

@@ -229,6 +229,9 @@ func (p *L4Proxy) dial(ctx context.Context, target string) (*l4TCPConn, error) {
 		if !stopCancel() {
 			<-cancelDone
 		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			p.closeClientConnIfCurrent(h3Client)
+		}
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		_ = stream.Close()
 		return nil, err
@@ -241,6 +244,9 @@ func (p *L4Proxy) dial(ctx context.Context, target string) (*l4TCPConn, error) {
 		}
 	}
 	if err != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			p.closeClientConnIfCurrent(h3Client)
+		}
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		_ = stream.Close()
 		return nil, err

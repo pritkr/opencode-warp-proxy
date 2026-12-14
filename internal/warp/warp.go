@@ -666,11 +666,12 @@ func (p *Pool) maintainOnce() {
 	}
 	needActive := len(p.active) < p.minActive
 	needStandby := len(p.standby) < p.standbyTarget && p.maxActive > 1
-	// Scale down excess idle slots above minActive after 5 minutes unused.
+	// Scale down excess idle slots above minActive after 5 minutes unused, and
+	// sweep stale, cooled-down, or superseded standby slots.
+	var toDrain []*sessionState
+	now := time.Now()
 	if len(p.active) > p.minActive {
-		now := time.Now()
 		var kept []*sessionState
-		var toDrain []*sessionState
 		for _, s := range p.active {
 			if len(kept) >= p.minActive && s.refs.Load() == 0 && !s.info.CreatedAt.IsZero() && now.Sub(s.info.CreatedAt) > 5*time.Minute && now.Sub(time.Unix(0, s.lastUsed.Load())) > 5*time.Minute {
 				toDrain = append(toDrain, s)
@@ -683,15 +684,40 @@ func (p *Pool) maintainOnce() {
 			for _, d := range toDrain {
 				d.draining.Store(true)
 			}
-			p.mu.Unlock()
-			for _, d := range toDrain {
-				d.closeConns()
-				p.closeSession(d)
-			}
-			return
 		}
 	}
+	var toCloseStandby []*sessionState
+	if len(p.standby) > 0 {
+		hasUsableChained := false
+		if p.localV6ExhaustedLocked() {
+			savedIdx := p.chainedIdx
+			_, hasUsableChained = p.pickChainedEndpointLocked(now)
+			p.chainedIdx = savedIdx
+		}
+		keptStandby := p.standby[:0]
+		for _, sb := range p.standby {
+			stale := !sb.info.CreatedAt.IsZero() && now.Sub(sb.info.CreatedAt) > 10*time.Minute
+			superseded := sb.info.Transport == "direct" && hasUsableChained
+			if !usable(sb) || stale || p.isSessionCooledLocked(sb, now) || superseded {
+				sb.draining.Store(true)
+				toCloseStandby = append(toCloseStandby, sb)
+				continue
+			}
+			keptStandby = append(keptStandby, sb)
+		}
+		p.standby = keptStandby
+	}
+	needActive = len(p.active) < p.minActive
+	needStandby = len(p.standby) < p.standbyTarget && p.maxActive > 1
 	p.mu.Unlock()
+
+	for _, d := range toDrain {
+		d.closeConns()
+		p.closeSession(d)
+	}
+	for _, sb := range toCloseStandby {
+		p.closeSession(sb)
+	}
 
 	if !needActive && !needStandby {
 		return
@@ -731,7 +757,9 @@ func (p *Pool) maintainOnce() {
 func realFactory(tlsCfg *tls.Config, idn *identity) sessionFactory {
 	qcfg := &quic.Config{
 		EnableDatagrams:                false,
-		KeepAlivePeriod:                30 * time.Second,
+		HandshakeIdleTimeout:           6 * time.Second,
+		MaxIdleTimeout:                 20 * time.Second,
+		KeepAlivePeriod:                10 * time.Second,
 		InitialConnectionReceiveWindow: 10_000_000,
 		MaxConnectionReceiveWindow:     10_000_000,
 		InitialStreamReceiveWindow:     1_000_000,
@@ -879,7 +907,12 @@ func (p *Pool) pickLocalEndpointLocked(now time.Time) endpoint {
 	if fallback.label != "" {
 		return fallback
 	}
-	return p.endpoints[0]
+	if len(p.endpoints) == 0 {
+		return endpoint{}
+	}
+	cand := p.endpoints[p.epIdx%len(p.endpoints)]
+	p.epIdx++
+	return cand
 }
 
 // createSessionLocked creates a session on the next endpoint in cycle, probes
@@ -937,7 +970,11 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 		}
 		p.mu.Lock()
 		if ep.upstream == "" && ctx.Err() == nil {
-			p.coolLocked("ep:"+ep.label, 30*time.Minute, time.Now())
+			coolDur := 15 * time.Second
+			if ep.udp != nil && ep.udp.IP != nil && ep.udp.IP.To4() == nil {
+				coolDur = 2 * time.Minute
+			}
+			p.coolLocked("ep:"+ep.label, coolDur, time.Now())
 		}
 		var nextEP endpoint
 		if ep.upstream != "" {
@@ -968,6 +1005,14 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 			_ = dialer.Close()
 			if ep.upstream != "" && ctx.Err() == nil {
 				p.quarantineUpstream(ep.upstream)
+			} else if ep.upstream == "" && ctx.Err() == nil {
+				coolDur := 15 * time.Second
+				if ep.udp != nil && ep.udp.IP != nil && ep.udp.IP.To4() == nil {
+					coolDur = 2 * time.Minute
+				}
+				p.mu.Lock()
+				p.coolLocked("ep:"+ep.label, coolDur, time.Now())
+				p.mu.Unlock()
 			}
 			return nil, fmt.Errorf("fallback endpoint %s probe failed (no egress)", ep.label)
 		}
@@ -1025,6 +1070,28 @@ func (p *Pool) isActiveLocked(s *sessionState) bool {
 	return false
 }
 
+func (p *Pool) isSessionCooledLocked(s *sessionState, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	if s.info.EgressV6 != "" && p.isV6CooledDownLocked(s.info.EgressV6) {
+		return true
+	}
+	if s.info.Transport == "direct" && p.isCooledLocked("direct", now) {
+		return true
+	}
+	if s.upstream != "" && (p.isCooledLocked("up:"+s.upstream, now) || p.isCooledLocked("dead:"+s.upstream, now)) {
+		return true
+	}
+	if s.info.Colo != "" && p.isCooledLocked("colo:"+s.info.Colo, now) {
+		return true
+	}
+	if s.epColo != "" && s.epColo != s.info.Colo && p.isCooledLocked("colo:"+s.epColo, now) {
+		return true
+	}
+	return false
+}
+
 func (p *Pool) pickLeastLoadedLocked() *sessionState {
 	var best *sessionState
 	var bestRefs int64
@@ -1033,6 +1100,7 @@ func (p *Pool) pickLeastLoadedLocked() *sessionState {
 	if n == 0 {
 		return nil
 	}
+	now := time.Now()
 	start := p.rrIdx % n
 	p.rrIdx++
 	for i := range n {
@@ -1040,8 +1108,7 @@ func (p *Pool) pickLeastLoadedLocked() *sessionState {
 		if !usable(s) {
 			continue
 		}
-		cool := (s.info.EgressV6 != "" && p.isV6CooledDownLocked(s.info.EgressV6)) ||
-			(s.info.Transport == "direct" && p.isCooledLocked("direct", time.Now()))
+		cool := p.isSessionCooledLocked(s, now)
 		refs := s.refs.Load()
 		if best == nil || (!cool && bestCool) || (cool == bestCool && refs < bestRefs) {
 			best = s
@@ -1321,8 +1388,8 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 			}
 		}
 	}
-	if (target == nil || target.refs.Load() == 0) && len(p.active) > 0 {
-		// Unkeyed client (no Proxy-Authorization) or idle bound slot: prefer
+	if target == nil && len(p.active) > 0 {
+		// Unkeyed client (no Proxy-Authorization) or unbound key: prefer
 		// rotating a slot that actually holds open CONNECT tunnels (refs > 0),
 		// preferring local/DEL slots over already-escalated warp-over-proxy slots.
 		var busiest *sessionState
@@ -1330,7 +1397,7 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 			if s.refs.Load() == 0 {
 				continue
 			}
-			if busiest == nil || (busiest.upstream != "" && s.upstream == "") || s.refs.Load() > busiest.refs.Load() {
+			if busiest == nil || (busiest.upstream != "" && s.upstream == "") || ((busiest.upstream == "") == (s.upstream == "") && s.refs.Load() > busiest.refs.Load()) {
 				busiest = s
 			}
 		}
@@ -1555,6 +1622,11 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	}
 	for _, s := range extraDrain {
 		if s != nil && s != cand {
+			for k, b := range p.bindings {
+				if b.sess == s {
+					p.bindings[k] = bindingEntry{sess: cand, lastSeen: nowAfter}
+				}
+			}
 			p.replacedBy[s.info.ID] = cand
 		}
 	}
@@ -1853,7 +1925,22 @@ func (d *httpUpstreamDialer) DialContext(ctx context.Context, target string) (ne
 		deadline = dl
 	}
 	_ = conn.SetDeadline(deadline)
-	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	cancelDone := make(chan struct{})
+	stopWatch := context.AfterFunc(ctx, func() {
+		close(cancelDone)
+		_ = conn.Close()
+	})
+	abortOnCancel := func(fallbackErr error) error {
+		if !stopWatch() {
+			<-cancelDone
+			_ = conn.Close()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		_ = conn.Close()
+		return fallbackErr
+	}
 
 	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
 	if d.auth != "" {
@@ -1861,16 +1948,21 @@ func (d *httpUpstreamDialer) DialContext(ctx context.Context, target string) (ne
 	}
 	req += "\r\n"
 	if _, err := io.WriteString(conn, req); err != nil {
-		stopWatch()
-		_ = conn.Close()
-		return nil, err
+		return nil, abortOnCancel(err)
 	}
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
-	stopWatch()
 	if err != nil {
+		return nil, abortOnCancel(err)
+	}
+	if !stopWatch() {
+		_ = resp.Body.Close()
+		<-cancelDone
 		_ = conn.Close()
-		return nil, err
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

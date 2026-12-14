@@ -106,6 +106,7 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, ce
 //   - *connectip.Conn: The Connect-IP connection instance.
 //   - *http.Response: The response from the Connect-IP handshake.
 //   - error: An error if the connection setup fails.
+//
 // DialContextFunc dials a raw TCP connection to addr.
 type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 

@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
 	"github.com/pritkr/opencode-warp-proxy/internal/config"
 	"github.com/pritkr/opencode-warp-proxy/internal/control"
 	"github.com/pritkr/opencode-warp-proxy/internal/proxy"
@@ -363,7 +364,7 @@ func cmdRun(args []string) int {
 		return 1
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer cancel()
 
 	pool, err := warp.NewPool(ctx, warpPath)
@@ -540,10 +541,7 @@ func installTriggerPlugin() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(p, plugin.TriggerJS, 0o644); err != nil {
+	if err := atomicfile.WriteFile(p, plugin.TriggerJS, 0o644); err != nil {
 		return "", err
 	}
 	return p, nil
