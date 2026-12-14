@@ -156,6 +156,13 @@ type bindingEntry struct {
 }
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
+type rotateFlight struct {
+	done chan struct{}
+	sess *sessionState
+	info SessionInfo
+	err  error
+}
+
 type Pool struct {
 	mu               sync.Mutex
 	createSem        chan struct{}
@@ -164,6 +171,7 @@ type Pool struct {
 	standby          []*sessionState
 	bindings         map[string]bindingEntry
 	replacedBy       map[uint64]*sessionState
+	inflightRotates  map[uint64]*rotateFlight
 	nextID           uint64
 	epIdx            int
 	rrIdx            int
@@ -582,11 +590,12 @@ func newPoolWithFactory(eps []endpoint, factory sessionFactory, probe probeFunc)
 		minActive:     minA,
 		maxActive:     maxA,
 		standbyTarget: standby,
-		bindings:      make(map[string]bindingEntry),
-		replacedBy:    make(map[uint64]*sessionState),
-		stopCh:        make(chan struct{}),
-		wakeCh:        make(chan struct{}, 1),
-		createSem:     make(chan struct{}, 1),
+		bindings:        make(map[string]bindingEntry),
+		replacedBy:      make(map[uint64]*sessionState),
+		inflightRotates: make(map[uint64]*rotateFlight),
+		stopCh:          make(chan struct{}),
+		wakeCh:          make(chan struct{}, 1),
+		createSem:       make(chan struct{}, 4),
 		ctx:           ctx,
 		cancel:        cancel,
 	}
@@ -604,6 +613,15 @@ func (p *Pool) lockCreate(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func (p *Pool) tryLockCreate() bool {
+	select {
+	case p.createSem <- struct{}{}:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -734,7 +752,7 @@ func (p *Pool) maintainOnce() {
 	}
 	ctx, cancel := context.WithTimeout(p.poolCtx(), 20*time.Second)
 	defer cancel()
-	if err := p.lockCreate(ctx); err != nil {
+	if !p.tryLockCreate() {
 		return
 	}
 	sess, err := p.createSessionLocked(ctx)
@@ -880,10 +898,10 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 			return cand, true
 		}
 	}
-	// Pass 4: all non-dead upstreams are 429-cooled. If local DEL/BOM isn't
-	// heavily cooled yet (< 3 cooled /64s), fall back to local instead of
-	// trapping rotations on a single exhausted upstream.
-	if p.activeV6CooldownsLocked(now) < 3 {
+	// Pass 4: all non-dead upstreams are 429-cooled. If we only have 1 upstream
+	// and local DEL/BOM isn't heavily cooled yet (< 3 cooled /64s), fall back
+	// to local instead of trapping rotations on that single exhausted upstream.
+	if n <= 1 && p.activeV6CooldownsLocked(now) < 3 {
 		return endpoint{}, false
 	}
 	bestIdx := -1
@@ -1016,7 +1034,7 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 		if ep.upstream == "" && ctx.Err() == nil {
 			coolDur := 15 * time.Second
 			if ep.udp != nil && ep.udp.IP != nil && ep.udp.IP.To4() == nil {
-				coolDur = 2 * time.Minute
+				coolDur = 30 * time.Minute
 			}
 			p.coolLocked("ep:"+ep.label, coolDur, time.Now())
 		}
@@ -1052,7 +1070,7 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 			} else if ep.upstream == "" && ctx.Err() == nil {
 				coolDur := 15 * time.Second
 				if ep.udp != nil && ep.udp.IP != nil && ep.udp.IP.To4() == nil {
-					coolDur = 2 * time.Minute
+					coolDur = 30 * time.Minute
 				}
 				p.mu.Lock()
 				p.coolLocked("ep:"+ep.label, coolDur, time.Now())
@@ -1499,8 +1517,83 @@ func (p *Pool) popStandbyLocked(prev *sessionState) *sessionState {
 	return chosen
 }
 
-func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool) (SessionInfo, bool, error) {
+func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool) (retInfo SessionInfo, retDebounced bool, retErr error) {
 	enteredAt := time.Now()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return SessionInfo{}, false, errClosed
+	}
+	if prev != nil && !p.isActiveLocked(prev) {
+		repl := p.replacedBy[prev.info.ID]
+		for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
+			repl = p.replacedBy[repl.info.ID]
+		}
+		if p.isActiveLocked(repl) {
+			if !p.isV6CooledDownLocked(repl.info.EgressV6) && repl.info.CreatedAt.After(enteredAt.Add(-5*time.Second)) {
+				if key != "" {
+					p.setBindingLocked(key, repl, time.Now())
+				}
+				info := repl.info
+				info.Active = true
+				info.ActiveConns = repl.refs.Load()
+				p.mu.Unlock()
+				return info, true, nil
+			}
+			prev = repl
+		} else {
+			prev = nil
+		}
+	}
+	var flight *rotateFlight
+	var flightKey uint64
+	if prev != nil {
+		flightKey = prev.info.ID
+		if existing := p.inflightRotates[flightKey]; existing != nil {
+			p.mu.Unlock()
+			select {
+			case <-existing.done:
+			case <-ctx.Done():
+				return SessionInfo{}, false, ctx.Err()
+			}
+			if existing.err != nil {
+				return SessionInfo{}, false, existing.err
+			}
+			p.mu.Lock()
+			info := existing.info
+			info.Active = true
+			if existing.sess != nil {
+				if key != "" && p.isActiveLocked(existing.sess) {
+					p.setBindingLocked(key, existing.sess, time.Now())
+				}
+				info.ActiveConns = existing.sess.refs.Load()
+			}
+			p.mu.Unlock()
+			return info, true, nil
+		}
+		if p.inflightRotates == nil {
+			p.inflightRotates = make(map[uint64]*rotateFlight)
+		}
+		flight = &rotateFlight{done: make(chan struct{})}
+		p.inflightRotates[flightKey] = flight
+	}
+	p.mu.Unlock()
+
+	var rotatedSess *sessionState
+	if flight != nil {
+		defer func() {
+			flight.sess = rotatedSess
+			flight.info = retInfo
+			flight.err = retErr
+			p.mu.Lock()
+			if p.inflightRotates[flightKey] == flight {
+				delete(p.inflightRotates, flightKey)
+			}
+			p.mu.Unlock()
+			close(flight.done)
+		}()
+	}
+
 	if err := p.lockCreate(ctx); err != nil {
 		return SessionInfo{}, false, err
 	}
@@ -1511,7 +1604,7 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 		p.mu.Unlock()
 		return SessionInfo{}, false, errClosed
 	}
-	// Re-check after acquiring createMu: another caller may have just rotated prev.
+	// Re-check after acquiring createSem: another caller may have just rotated prev.
 	if prev != nil && !p.isActiveLocked(prev) {
 		repl := p.replacedBy[prev.info.ID]
 		for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
@@ -1526,6 +1619,7 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 				info.Active = true
 				info.ActiveConns = repl.refs.Load()
 				p.mu.Unlock()
+				rotatedSess = repl
 				return info, true, nil
 			}
 			prev = repl
@@ -1720,6 +1814,7 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	if closeOld {
 		p.closeSession(prev)
 	}
+	rotatedSess = cand
 	info := cand.info
 	info.Active = true
 	info.ActiveConns = cand.refs.Load()

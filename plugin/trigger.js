@@ -284,8 +284,12 @@ async function performRotation(reason, key = "") {
         }
         SHARED.rekeyedProjects.add(key);
       }
+      if (!rotatedOk && !debounced) {
+        SHARED.lastRotateByKey.delete(k);
+      }
       return { rotated: rotatedOk, debounced };
     } catch (e) {
+      SHARED.lastRotateByKey.delete(k);
       auditLog(`rotate_err reason=${reason} key=${k} err=${e?.message || e}`);
       return { rotated: false, debounced: false };
     } finally {

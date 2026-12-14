@@ -200,7 +200,7 @@ func FilterUpstreams(ctx context.Context, rawURLs []string, opts FilterOptions) 
 	localColo := opts.LocalColo
 	if localColo == "" && !opts.AllowSameColo {
 		pctx, pcancel := context.WithTimeout(ctx, 4*time.Second)
-		_, _, localColo = probeTraceTCP(pctx, func(dctx context.Context, network, addr string) (net.Conn, error) {
+		_, _, localColo, _ = probeTraceTCP(pctx, func(dctx context.Context, network, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(dctx, network, addr)
 		})
 		pcancel()
@@ -266,7 +266,7 @@ func checkOneUpstream(ctx context.Context, raw string, maxRTT time.Duration, loc
 	// Stage 1: Fast HTTPS trace + colo + RTT (uses :443 so port-443-only CONNECT proxies pass).
 	c1, cancel1 := context.WithTimeout(ctx, 4*time.Second)
 	start := time.Now()
-	v4, v6, colo := probeTraceTCP(c1, dialTCP)
+	v4, v6, colo, loc := probeTraceTCP(c1, dialTCP)
 	rtt := time.Since(start)
 	cancel1()
 
@@ -280,7 +280,7 @@ func checkOneUpstream(ctx context.Context, raw string, maxRTT time.Duration, loc
 	if !opts.AllowSameColo && localColo != "" && strings.EqualFold(colo, localColo) {
 		return FilteredUpstream{}, false
 	}
-	if strings.EqualFold(colo, "HKG") || strings.EqualFold(colo, "MFM") {
+	if strings.EqualFold(colo, "HKG") || strings.EqualFold(colo, "MFM") || isRestrictedLoc(loc) {
 		return FilteredUpstream{}, false
 	}
 
@@ -332,15 +332,34 @@ func isPublicIP(raw string) bool {
 	return true
 }
 
-func probeTraceTCP(ctx context.Context, dialTCP tcpDialFunc) (v4, v6, colo string) {
+func isRestrictedLoc(loc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(loc)) {
+	case "CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseTraceLoc(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if val, ok := strings.CutPrefix(line, "loc="); ok {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
+}
+
+func probeTraceTCP(ctx context.Context, dialTCP tcpDialFunc) (v4, v6, colo, loc string) {
 	conn, err := dialTCP(ctx, "tcp", "www.cloudflare.com:443")
 	if err != nil {
-		return "", "", ""
+		return "", "", "", ""
 	}
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: "www.cloudflare.com"})
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
-		return "", "", ""
+		return "", "", "", ""
 	}
 	defer func() { _ = tlsConn.Close() }()
 	dl := time.Now().Add(4 * time.Second)
@@ -351,10 +370,12 @@ func probeTraceTCP(ctx context.Context, dialTCP tcpDialFunc) (v4, v6, colo strin
 	stopCancel := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
 	defer stopCancel()
 	if _, err := io.WriteString(tlsConn, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: opencode-warp\r\nConnection: close\r\n\r\n"); err != nil {
-		return "", "", ""
+		return "", "", "", ""
 	}
 	b, _ := io.ReadAll(io.LimitReader(tlsConn, 8192))
-	return parseTrace(string(b))
+	raw := string(b)
+	v4, v6, colo = parseTrace(raw)
+	return v4, v6, colo, parseTraceLoc(raw)
 }
 
 func ipSubnet24(rawIP string) string {
