@@ -871,8 +871,12 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 			return cand, true
 		}
 	}
-	// Pass 4: all non-dead upstreams are 429-cooled; pick the one whose
-	// cooldown expires earliest so we don't immediately re-pick a just-429'd proxy.
+	// Pass 4: all non-dead upstreams are 429-cooled. If local DEL/BOM isn't
+	// heavily cooled yet (< 3 cooled /64s), fall back to local instead of
+	// trapping rotations on a single exhausted upstream.
+	if p.activeV6CooldownsLocked(now) < 3 {
+		return endpoint{}, false
+	}
 	bestIdx := -1
 	var bestUntil time.Time
 	for off := range n {
