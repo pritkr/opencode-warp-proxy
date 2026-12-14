@@ -261,16 +261,29 @@ func cmdStop(args []string) int {
 	}
 
 	ctrlAddr := config.ControlAddr()
+	st, stErr := control.GetStatus(ctrlAddr)
 	if err := control.Stop(ctrlAddr); err != nil {
 		fmt.Fprintf(os.Stderr, "stop daemon: %v\n", err)
 		return 1
+	}
+	probeAddr := ""
+	if stErr == nil && st.ProxyAddr != "" {
+		probeAddr = normalizeProbeAddr(st.ProxyAddr)
 	}
 	deadline := time.Now().Add(6 * time.Second)
 	stopped := false
 	for time.Now().Before(deadline) {
 		if _, err := control.GetStatus(ctrlAddr); err != nil {
-			stopped = true
-			break
+			if probeAddr == "" {
+				stopped = true
+				break
+			}
+			if c, derr := net.DialTimeout("tcp", probeAddr, 100*time.Millisecond); derr != nil {
+				stopped = true
+				break
+			} else {
+				_ = c.Close()
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -280,6 +293,20 @@ func cmdStop(args []string) int {
 	}
 	fmt.Println("stopped")
 	return 0
+}
+
+func normalizeProbeAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	switch host {
+	case "", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	}
+	return addr
 }
 
 func cmdStatus(args []string) int {

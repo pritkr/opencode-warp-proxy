@@ -8,7 +8,7 @@ const TRANSIENT_RE = /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EH
 const PROXY_502_RE = /ERR_PROXY_TUNNEL|502 Bad Gateway/i;
 const DEBOUNCE_MS = 250;
 const RESUME_COOLDOWN_MS = 500;
-const MAX_CONSECUTIVE_RESUMES = 5;
+const MAX_CONSECUTIVE_RESUMES = 8;
 const RECONNECT_MS = 1000;
 const RECENT_ROTATE_MS = 3000;
 
@@ -249,7 +249,7 @@ async function performRotation(reason, key = "") {
   if (inFlight) return inFlight;
   const now = Date.now();
   const last = SHARED.lastRotateByKey.get(k) || 0;
-  if (now - last < DEBOUNCE_MS) return false;
+  if (now - last < DEBOUNCE_MS) return { rotated: false, debounced: false, localDebounced: true };
   SHARED.lastRotateByKey.set(k, now);
   if (SHARED.lastRotateByKey.size > 1024) {
     for (const [ek, ts] of SHARED.lastRotateByKey) {
@@ -284,15 +284,10 @@ async function performRotation(reason, key = "") {
         }
         SHARED.rekeyedProjects.add(key);
       }
-      if (rotatedOk || debounced) {
-        SHARED.lastRotateResult = rotatedOk ? "rotated" : "debounced";
-      } else {
-        SHARED.lastRotateResult = "failed";
-      }
-      return rotatedOk;
+      return { rotated: rotatedOk, debounced };
     } catch (e) {
       auditLog(`rotate_err reason=${reason} key=${k} err=${e?.message || e}`);
-      return false;
+      return { rotated: false, debounced: false };
     } finally {
       SHARED.rotatePromises.delete(k);
     }
@@ -303,23 +298,42 @@ async function performRotation(reason, key = "") {
 
 async function handleEvent(ev, ctx) {
   const payload = ev?.data || ev?.properties || ev;
-  if (
-    ev?.type === "session.execution.succeeded" ||
-    ev?.type === "session.execution.completed" ||
-    ev?.type === "session.idle" ||
-    (ev?.type === "session.status" && payload?.status?.type === "idle")
-  ) {
+  if (ev?.type === "session.execution.interrupted") {
     const sid = payload?.sessionID || ev?.durable?.aggregateID;
     if (sid && SHARED.resumeState.has(sid)) {
       const prev = SHARED.resumeState.get(sid);
-      if (prev.sentAt && Date.now() - prev.sentAt > 500) {
+      if (prev.timerId) {
+        clearTimeout(prev.timerId);
+        prev.timerId = null;
+      }
+      prev.inFlightSince = 0;
+      SHARED.resumeState.delete(sid);
+    }
+    return;
+  }
+  const isCompleted =
+    ev?.type === "session.execution.succeeded" ||
+    ev?.type === "session.execution.completed";
+  const isIdle =
+    ev?.type === "session.idle" ||
+    (ev?.type === "session.status" && payload?.status?.type === "idle");
+  if (isCompleted || isIdle) {
+    const sid = payload?.sessionID || ev?.durable?.aggregateID;
+    if (sid && SHARED.resumeState.has(sid)) {
+      const prev = SHARED.resumeState.get(sid);
+      if (isCompleted || (prev.sentAt && Date.now() - prev.sentAt > 500)) {
+        if (prev.timerId) {
+          clearTimeout(prev.timerId);
+          prev.timerId = null;
+        }
+        prev.inFlightSince = 0;
         auditLog(`recovery_ok sid=${sid} attempts=${prev.count} kind=resume`);
         SHARED.resumeState.delete(sid);
         SHARED.retryRotated.delete(sid);
       }
     } else if (sid && SHARED.retryRotated.has(sid)) {
       const ts = SHARED.retryRotated.get(sid);
-      if (Date.now() - ts > 500) {
+      if (isCompleted || Date.now() - ts > 500) {
         auditLog(`recovery_ok sid=${sid} attempts=1 kind=hook_retry`);
         SHARED.retryRotated.delete(sid);
       }
@@ -349,7 +363,7 @@ async function handleEvent(ev, ctx) {
     }
     // Claim synchronously before awaiting rotation so concurrent events cannot double-fire.
     const nextAttempt = st.count + 1;
-    const entry = { count: nextAttempt, lastAt: now, sentAt: 0, inFlightSince: now };
+    const entry = { count: nextAttempt, lastAt: now, sentAt: 0, inFlightSince: now, timerId: null };
     if (SHARED.resumeState.size >= 1024) {
       for (const [k, v] of SHARED.resumeState) {
         if (!v?.inFlightSince || now - v.inFlightSince >= 60_000) {
@@ -370,19 +384,30 @@ async function handleEvent(ev, ctx) {
         // A retry-hook or global rotation is already running: wait
         // for that tunnel instead of resuming onto the old egress.
         const results = await Promise.all(inFlightList);
-        if (!results.some(Boolean)) await new Promise((r) => setTimeout(r, 500));
+        if (!results.some((r) => r?.rotated)) {
+          await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 500)));
+        }
       } else if (!retryTs || now - retryTs > RECENT_ROTATE_MS) {
-        const rotated = await performRotation(isProxy502 ? "transient:proxy" : (ev?.type || "event"), sessionID);
-        if (!rotated) {
-          // Another session just rotated; wait briefly for its new tunnel instead of rotating off it.
-          await new Promise((r) => setTimeout(r, 500));
+        const res = await performRotation(isProxy502 ? "transient:proxy" : (ev?.type || "event"), sessionID);
+        if (!res?.rotated) {
+          // Another session just rotated; stagger briefly so 50 agents don't stampede the same slot.
+          await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 500)));
         }
       }
+    }
+    if (SHARED.resumeState.get(sessionID) !== entry) {
+      entry.inFlightSince = 0;
+      return;
     }
     entry.lastAt = Date.now();
     const delayMs = isQuota ? 100 : Math.min(8000, 1000 * (2 ** Math.max(0, nextAttempt - 1)));
     auditLog(`resume_send sid=${sessionID} attempt=${nextAttempt} kind=${isQuota ? "quota" : (isProxy502 ? "proxy502" : "transient")}`);
-    setTimeout(() => {
+    entry.timerId = setTimeout(() => {
+      entry.timerId = null;
+      if (SHARED.resumeState.get(sessionID) !== entry) {
+        entry.inFlightSince = 0;
+        return;
+      }
       try {
         entry.sentAt = Date.now();
         Promise.resolve(
@@ -444,8 +469,8 @@ export default {
         await ctx.session.hook("retry", async (event) => {
           if (!QUOTA_RE.test(JSON.stringify(event?.error || event))) return;
           const sid = event?.sessionID || event?.session?.id || "";
-          const ok = await performRotation("hook:retry", sid);
-          if ((ok || SHARED.lastRotateResult === "debounced") && sid) {
+          const res = await performRotation("hook:retry", sid);
+          if ((res?.rotated || res?.debounced) && sid) {
             if (SHARED.retryRotated.size >= 1024) {
               const oldest = SHARED.retryRotated.keys().next().value;
               if (oldest !== undefined) SHARED.retryRotated.delete(oldest);

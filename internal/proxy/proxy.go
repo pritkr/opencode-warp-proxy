@@ -310,6 +310,24 @@ func (s *Server) requestContext(reqCtx context.Context) (context.Context, contex
 	}
 }
 
+func isLocalTargetDNSError(err error, target string) bool {
+	if err == nil {
+		return false
+	}
+	if strings.Contains(err.Error(), "DNS resolution failed") {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		host, _, splitErr := net.SplitHostPort(target)
+		if splitErr != nil {
+			host = target
+		}
+		return host == "" || strings.EqualFold(dnsErr.Name, host)
+	}
+	return false
+}
+
 func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Conn, func(), error) {
 	timeout := s.dialTimeout
 	if timeout <= 0 {
@@ -390,7 +408,7 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 			return conn, release, nil
 		}
 		dialCancel()
-		if attempt < 2 && ctx.Err() == nil {
+		if attempt < 2 && ctx.Err() == nil && !isLocalTargetDNSError(err, target) {
 			if fp, ok := s.pool.(FailoverPool); ok {
 				failCtx, failCancel := context.WithTimeout(ctx, 15*time.Second)
 				fp.FailoverKey(failCtx, key)

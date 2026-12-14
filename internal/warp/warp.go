@@ -501,7 +501,7 @@ func (p *Pool) reCurateOnce() {
 		TLSConfig:    p.tlsCfg,
 		MasqueTarget: p.masqueTCPEP.String(),
 	})
-	if ctx.Err() != nil {
+	if p.poolCtx().Err() != nil {
 		return
 	}
 	if len(verified) == 0 {
@@ -509,6 +509,7 @@ func (p *Pool) reCurateOnce() {
 		return
 	}
 
+	partial := ctx.Err() != nil
 	chained := make([]endpoint, 0, len(verified))
 	keep := make(map[string]struct{}, len(verified))
 	for _, u := range verified {
@@ -524,6 +525,14 @@ func (p *Pool) reCurateOnce() {
 	}
 	p.mu.Lock()
 	if !p.closed {
+		if partial {
+			for _, old := range p.chainedEndpoints {
+				if _, ok := keep[old.upstream]; !ok {
+					keep[old.upstream] = struct{}{}
+					chained = append(chained, old)
+				}
+			}
+		}
 		p.chainedEndpoints = chained
 		p.chainedIdx = 0
 		p.clearCooldownPrefixLocked("up:", keep)
@@ -537,7 +546,7 @@ func (p *Pool) reCurateOnce() {
 	p.mu.Unlock()
 	p.triggerWake()
 
-	if os.Getenv("OPENCODE_WARP_AUTO_PRUNE") == "1" && p.upstreamsPath != "" {
+	if !partial && os.Getenv("OPENCODE_WARP_AUTO_PRUNE") == "1" && p.upstreamsPath != "" {
 		if fileOnly := LoadUpstreamFileOnly(p.upstreamsPath); len(fileOnly) > 0 {
 			fileSet := make(map[string]struct{}, len(fileOnly))
 			for _, u := range fileOnly {
@@ -697,7 +706,7 @@ func (p *Pool) maintainOnce() {
 		keptStandby := p.standby[:0]
 		for _, sb := range p.standby {
 			stale := !sb.info.CreatedAt.IsZero() && now.Sub(sb.info.CreatedAt) > 10*time.Minute
-			superseded := sb.info.Transport == "direct" && hasUsableChained
+			superseded := sb.upstream == "" && hasUsableChained
 			if !usable(sb) || stale || p.isSessionCooledLocked(sb, now) || superseded {
 				sb.draining.Store(true)
 				toCloseStandby = append(toCloseStandby, sb)
@@ -937,7 +946,9 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 
 	dialer, err := p.factory(ctx, ep)
 	if err != nil && useChained {
-		p.quarantineUpstream(ep.upstream)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errClosed) {
+			p.quarantineUpstream(ep.upstream)
+		}
 		// Try one more non-quarantined chained upstream before falling back to Tier 0.
 		p.mu.Lock()
 		nextChained, hasNext := p.pickChainedEndpointLocked(time.Now())
@@ -945,7 +956,7 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 		if hasNext {
 			ep = nextChained
 			dialer, err = p.factory(ctx, ep)
-			if err != nil {
+			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errClosed) {
 				p.quarantineUpstream(ep.upstream)
 			}
 		}
@@ -959,7 +970,7 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create session on %s: %w", ep.label, err)
 	}
-	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	v4, v6, colo := p.probe(pctx, dialer)
 	cancel()
 
@@ -991,14 +1002,14 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 		}
 		nd, nerr := p.factory(ctx, nextEP)
 		if nerr != nil {
-			if nextEP.upstream != "" && ctx.Err() == nil && !errors.Is(nerr, errClosed) && !errors.Is(nerr, context.Canceled) && !errors.Is(nerr, context.DeadlineExceeded) {
+			if nextEP.upstream != "" && ctx.Err() == nil && !errors.Is(err, errClosed) && !errors.Is(nerr, errClosed) && !errors.Is(nerr, context.Canceled) {
 				p.quarantineUpstream(nextEP.upstream)
 			}
 			return nil, fmt.Errorf("fallback session on %s: %w", nextEP.label, nerr)
 		}
 		dialer = nd
 		ep = nextEP
-		pctx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
+		pctx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
 		v4, v6, colo = p.probe(pctx2, dialer)
 		cancel2()
 		if v4 == "" && v6 == "" && colo == "" {
@@ -1240,6 +1251,24 @@ func (p *Pool) acquireSessionFor(ctx context.Context, key string) (*sessionState
 	return sess, nil
 }
 
+func isLocalTargetDNSError(err error, target string) bool {
+	if err == nil {
+		return false
+	}
+	if strings.Contains(err.Error(), "DNS resolution failed") {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		host, _, splitErr := net.SplitHostPort(target)
+		if splitErr != nil {
+			host = target
+		}
+		return host == "" || strings.EqualFold(dnsErr.Name, host)
+	}
+	return false
+}
+
 // Acquire binds the caller to an active session from the pool.
 func (p *Pool) Acquire(ctx context.Context) (DialFunc, func(), error) {
 	return p.AcquireFor(ctx, "")
@@ -1284,7 +1313,7 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 		if err == nil {
 			return conn, nil
 		}
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errClosed) {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errClosed) || isLocalTargetDNSError(err, addr) {
 			return nil, err
 		}
 		recMu.Lock()

@@ -371,10 +371,11 @@ func ipSubnet24(rawIP string) string {
 // chainedWarpDialer runs a full usque HTTP/2 MASQUE tunnel over a TCP upstream
 // proxy (SOCKS5/HTTP), exposing a userspace netstack DialContext without root.
 type chainedWarpDialer struct {
-	tnet   *netstack.Net
-	cancel context.CancelFunc
-	dev    interface{ Close() error }
-	doneCh chan struct{}
+	tnet      *netstack.Net
+	cancel    context.CancelFunc
+	dev       interface{ Close() error }
+	doneCh    chan struct{}
+	closeOnce sync.Once
 }
 
 func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity, ep *net.TCPAddr, proxyURL string) (sessionDialer, error) {
@@ -433,11 +434,11 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 		return &chainedWarpDialer{tnet: tnet, cancel: cancel, dev: tunDev, doneCh: doneCh}, nil
 	case <-waitCtx.Done():
 		cancel()
+		_ = tunDev.Close()
 		select {
 		case <-doneCh:
 		case <-time.After(250 * time.Millisecond):
 		}
-		_ = tunDev.Close()
 		return nil, fmt.Errorf("chained %s tunnel timeout: %w", label, waitCtx.Err())
 	}
 }
@@ -448,13 +449,19 @@ func (c *chainedWarpDialer) DialContext(ctx context.Context, target string) (net
 
 func (c *chainedWarpDialer) Close() error {
 	c.cancel()
-	if c.doneCh != nil {
-		select {
-		case <-c.doneCh:
-		case <-time.After(250 * time.Millisecond):
+	var err error
+	c.closeOnce.Do(func() {
+		if c.dev != nil {
+			err = c.dev.Close()
 		}
-	}
-	return c.dev.Close()
+		if c.doneCh != nil {
+			select {
+			case <-c.doneCh:
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	})
+	return err
 }
 
 type tcpSessionDialer struct {

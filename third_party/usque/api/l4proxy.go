@@ -59,8 +59,10 @@ type L4Proxy struct {
 
 type l4HTTP3Client struct {
 	udpConn    *net.UDPConn
+	qtr        *quic.Transport
 	quicConn   *quic.Conn
 	clientConn *http3.ClientConn
+	consecErrs atomic.Int32
 }
 
 // NewL4Proxy creates an L4 proxy dialer from a configuration struct.
@@ -106,7 +108,7 @@ func (p *L4Proxy) Close() error {
 	p.client = nil
 	p.connMu.Unlock()
 	if client != nil {
-		closeL4HTTP3(client.udpConn, client.quicConn)
+		closeL4HTTP3(client)
 	}
 	return nil
 }
@@ -229,9 +231,7 @@ func (p *L4Proxy) dial(ctx context.Context, target string) (*l4TCPConn, error) {
 		if !stopCancel() {
 			<-cancelDone
 		}
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			p.closeClientConnIfCurrent(h3Client)
-		}
+		p.recordStreamDialErr(ctx, h3Client, err)
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		_ = stream.Close()
 		return nil, err
@@ -244,13 +244,12 @@ func (p *L4Proxy) dial(ctx context.Context, target string) (*l4TCPConn, error) {
 		}
 	}
 	if err != nil {
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			p.closeClientConnIfCurrent(h3Client)
-		}
+		p.recordStreamDialErr(ctx, h3Client, err)
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 		_ = stream.Close()
 		return nil, err
 	}
+	h3Client.consecErrs.Store(0)
 	_ = stream.SetDeadline(time.Time{})
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
@@ -300,12 +299,14 @@ func (p *L4Proxy) getOrCreateClientConn(ctx context.Context) (*l4HTTP3Client, er
 	qtr := &quic.Transport{Conn: udpConn, ConnectionIDLength: 20}
 	quicConn, err := qtr.Dial(ctx, p.endpoint, p.tlsConfig, p.quicConfig)
 	if err != nil {
+		_ = qtr.Close()
 		_ = udpConn.Close()
 		return nil, err
 	}
 
 	newClient := &l4HTTP3Client{
 		udpConn:    udpConn,
+		qtr:        qtr,
 		quicConn:   quicConn,
 		clientConn: (&http3.Transport{}).NewClientConn(quicConn),
 	}
@@ -313,19 +314,51 @@ func (p *L4Proxy) getOrCreateClientConn(ctx context.Context) (*l4HTTP3Client, er
 	p.connMu.Lock()
 	if p.closed.Load() {
 		p.connMu.Unlock()
-		closeL4HTTP3(newClient.udpConn, newClient.quicConn)
+		closeL4HTTP3(newClient)
 		return nil, fmt.Errorf("l4 proxy closed")
 	}
 	if p.client != nil {
 		current := p.client
 		p.connMu.Unlock()
-		closeL4HTTP3(newClient.udpConn, newClient.quicConn)
+		closeL4HTTP3(newClient)
 		return current, nil
 	}
 	p.client = newClient
 	p.connMu.Unlock()
 
 	return newClient, nil
+}
+
+func (p *L4Proxy) recordStreamDialErr(ctx context.Context, h3Client *l4HTTP3Client, err error) {
+	if h3Client == nil {
+		return
+	}
+	if h3Client.quicConn != nil && h3Client.quicConn.Context().Err() != nil {
+		p.closeClientConnIfCurrent(h3Client)
+		return
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	var streamErr *quic.StreamError
+	if errors.As(err, &streamErr) {
+		return
+	}
+	var transportErr *quic.TransportError
+	var idleErr *quic.IdleTimeoutError
+	var resetErr *quic.StatelessResetError
+	var verErr *quic.VersionNegotiationError
+	var appErr *quic.ApplicationError
+	if errors.As(err, &transportErr) || errors.As(err, &idleErr) || errors.As(err, &resetErr) || errors.As(err, &verErr) || (errors.As(err, &appErr) && !appErr.Remote) {
+		p.closeClientConnIfCurrent(h3Client)
+		return
+	}
+	if h3Client.consecErrs.Add(1) >= 2 {
+		p.closeClientConnIfCurrent(h3Client)
+	}
 }
 
 func (p *L4Proxy) closeClientConnIfCurrent(expected *l4HTTP3Client) {
@@ -341,7 +374,7 @@ func (p *L4Proxy) closeClientConnIfCurrent(expected *l4HTTP3Client) {
 	p.client = nil
 	p.connMu.Unlock()
 
-	closeL4HTTP3(expected.udpConn, expected.quicConn)
+	closeL4HTTP3(expected)
 }
 
 func listenUDPForEndpoint(endpoint *net.UDPAddr) (*net.UDPConn, error) {
@@ -351,12 +384,18 @@ func listenUDPForEndpoint(endpoint *net.UDPAddr) (*net.UDPConn, error) {
 	return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
 }
 
-func closeL4HTTP3(udpConn *net.UDPConn, quicConn *quic.Conn) {
-	if quicConn != nil {
-		_ = quicConn.CloseWithError(0, "")
+func closeL4HTTP3(client *l4HTTP3Client) {
+	if client == nil {
+		return
 	}
-	if udpConn != nil {
-		_ = udpConn.Close()
+	if client.quicConn != nil {
+		_ = client.quicConn.CloseWithError(0, "")
+	}
+	if client.qtr != nil {
+		_ = client.qtr.Close()
+	}
+	if client.udpConn != nil {
+		_ = client.udpConn.Close()
 	}
 }
 
