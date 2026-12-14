@@ -851,7 +851,7 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 	// Pass 2: non-dead, non-429-cooled upstream.
 	// Pass 3: non-dead upstream, not in p.active (avoid piling slots onto one colo).
 	// Pass 4: any non-dead upstream (avoids falling back to exhausted local DEL).
-	for pass := range 5 {
+	for pass := range 4 {
 		for off := range n {
 			idx := (start + off) % n
 			cand := p.chainedEndpoints[idx]
@@ -870,6 +870,26 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 			p.chainedIdx = idx + 1
 			return cand, true
 		}
+	}
+	// Pass 4: all non-dead upstreams are 429-cooled; pick the one whose
+	// cooldown expires earliest so we don't immediately re-pick a just-429'd proxy.
+	bestIdx := -1
+	var bestUntil time.Time
+	for off := range n {
+		idx := (start + off) % n
+		cand := p.chainedEndpoints[idx]
+		if p.isCooledLocked("dead:"+cand.upstream, now) {
+			continue
+		}
+		until := p.cooldowns["up:"+cand.upstream]
+		if bestIdx == -1 || until.Before(bestUntil) {
+			bestIdx = idx
+			bestUntil = until
+		}
+	}
+	if bestIdx >= 0 {
+		p.chainedIdx = bestIdx + 1
+		return p.chainedEndpoints[bestIdx], true
 	}
 	return endpoint{}, false
 }
