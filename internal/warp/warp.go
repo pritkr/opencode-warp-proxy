@@ -676,7 +676,12 @@ func newPoolWithFactory(eps []endpoint, factory sessionFactory, probe probeFunc)
 	minA, maxA := poolBoundsFromEnv()
 	standby := 1
 	if maxA >= 4 {
-		standby = 2
+		standby = max(2, maxA/2)
+	}
+	if v := strings.TrimSpace(os.Getenv("OPENCODE_WARP_STANDBY_SIZE")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 16 {
+			standby = n
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Pool{
@@ -954,6 +959,12 @@ func (p *Pool) maintainOnce() {
 				if sb := p.popStandbyLocked(s); sb != nil {
 					s.retire()
 					p.active[i] = sb
+					for k, b := range p.bindings {
+						if b.sess == s {
+							p.bindings[k] = bindingEntry{sess: sb, lastSeen: now, keyed: b.keyed}
+						}
+					}
+					p.replacedBy[s.info.ID] = sb
 					toDrain = append(toDrain, s)
 					break
 				}
@@ -1073,15 +1084,30 @@ func (p *Pool) activeV6CooldownsLocked(now time.Time) int {
 	return activeCool
 }
 
+func (p *Pool) activeLocalV6CooldownsLocked(now time.Time) int {
+	n := 0
+	for k, until := range p.cooldowns {
+		if !strings.HasPrefix(k, "localv6:") {
+			continue
+		}
+		if now.Before(until) {
+			n++
+		} else {
+			delete(p.cooldowns, k)
+		}
+	}
+	return n
+}
+
 func (p *Pool) localV6ExhaustedLocked() bool {
 	if os.Getenv("OPENCODE_WARP_PREFER_UPSTREAMS") == "1" && !UpstreamsDisabled() {
-		return true
+		return len(p.chainedEndpoints) > 0
 	}
-	activeCool := p.activeV6CooldownsLocked(time.Now())
+	activeLocal := p.activeLocalV6CooldownsLocked(time.Now())
 	if len(p.chainedEndpoints) > 0 && !UpstreamsDisabled() {
-		return activeCool >= 1
+		return activeLocal >= 2
 	}
-	return activeCool >= 2
+	return activeLocal >= 4
 }
 
 func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
@@ -1105,32 +1131,29 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 	// Pass 0: non-dead, non-429-cooled upstream, non-cooled colo, not in p.active.
 	// Pass 1: non-dead, non-429-cooled upstream, non-cooled colo.
 	// Pass 2: non-dead, non-429-cooled upstream.
-	// Pass 3: non-dead upstream, not in p.active (avoid piling slots onto one colo).
-	// Pass 4: any non-dead upstream (avoids falling back to exhausted local DEL).
-	for pass := range 4 {
+	for pass := range 3 {
 		for off := range n {
 			idx := (start + off) % n
 			cand := p.chainedEndpoints[idx]
 			if p.isCooledLocked("dead:"+cand.upstream, now) {
 				continue
 			}
-			if pass < 3 && p.isCooledLocked("up:"+cand.upstream, now) {
+			if p.isCooledLocked("up:"+cand.upstream, now) {
 				continue
 			}
 			if pass < 2 && cand.colo != "" && p.isCooledLocked("colo:"+cand.colo, now) {
 				continue
 			}
-			if (pass == 0 || pass == 3) && cand.colo != "" && activeColos[cand.colo] {
+			if pass == 0 && cand.colo != "" && activeColos[cand.colo] {
 				continue
 			}
 			p.chainedIdx = idx + 1
 			return cand, true
 		}
 	}
-	// Pass 4: all non-dead upstreams are 429-cooled. If we only have 1 upstream
-	// and local DEL/BOM isn't heavily cooled yet (< 3 cooled /64s), fall back
-	// to local instead of trapping rotations on that single exhausted upstream.
-	if n <= 1 && p.activeV6CooldownsLocked(now) < 3 {
+	// If all non-dead upstreams are currently 429-cooled, fall back to local
+	// WARP endpoints unless OPENCODE_WARP_PREFER_UPSTREAMS=1 is set.
+	if os.Getenv("OPENCODE_WARP_PREFER_UPSTREAMS") != "1" {
 		return endpoint{}, false
 	}
 	bestIdx := -1
@@ -1457,6 +1480,23 @@ func (p *Pool) putBindingLocked(key string, s *sessionState, now time.Time, keye
 				delete(p.bindings, k)
 			}
 		}
+		if len(p.bindings) >= 2048 {
+			type kv struct {
+				k        string
+				lastSeen time.Time
+			}
+			entries := make([]kv, 0, len(p.bindings))
+			for k, b := range p.bindings {
+				entries = append(entries, kv{k: k, lastSeen: b.lastSeen})
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].lastSeen.Before(entries[j].lastSeen)
+			})
+			evict := len(entries) - 1536
+			for i := 0; i < evict; i++ {
+				delete(p.bindings, entries[i].k)
+			}
+		}
 	}
 	if prev, ok := p.bindings[key]; ok && prev.keyed {
 		keyed = true
@@ -1537,6 +1577,10 @@ retry:
 				p.mu.Unlock()
 				if closeEvicted {
 					go p.closeSession(evicted)
+				} else if key != "" {
+					evicted.closeConnsForKey(key)
+				} else {
+					evicted.closeOnlyUnkeyedConns()
 				}
 				return sb, nil
 			}
@@ -1633,7 +1677,7 @@ retry:
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errClosed
+		return nil, fmt.Errorf("no ready sessions")
 	}
 	p.active = append(p.active, sess)
 	if key != "" {
@@ -1685,14 +1729,19 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 	var recMu sync.Mutex
 	var recovered []*sessionState
 	var bindingReleased bool
+	var sessReleased bool
 	release := func() {
 		once.Do(func() {
 			recMu.Lock()
 			rec := recovered
 			recovered = nil
 			bindingReleased = true
+			dropSess := !sessReleased
+			sessReleased = true
 			recMu.Unlock()
-			sess.release(p)
+			if dropSess {
+				sess.release(p)
+			}
 			for _, s := range rec {
 				s.release(p)
 			}
@@ -1779,6 +1828,10 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 			}
 			p.mu.Unlock()
 			recovered = append(recovered, alt)
+			if !sessReleased && alt != sess {
+				sessReleased = true
+				sess.release(p)
+			}
 			return c, nil
 		}
 		if stillActive {
@@ -1799,6 +1852,10 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 			return nil, err
 		}
 		recovered = append(recovered, next)
+		if !sessReleased && next != sess {
+			sessReleased = true
+			sess.release(p)
+		}
 		return conn, nil
 	}
 	return dial, release, nil
@@ -2097,26 +2154,32 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 		if f.err != nil {
 			return SessionInfo{}, false, f.err
 		}
-		if joined && key != "" && prev != nil {
-			prev.closeConnsForKey(key)
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
-				info := b.sess.info
-				info.Active = true
-				info.ActiveConns = b.sess.refs.Load()
-				return info, true, nil
+		if joined && prev != nil {
+			if key != "" {
+				prev.closeConnsForKey(key)
+			} else if quotaHit {
+				prev.closeOnlyUnkeyedConns()
 			}
-			repl := p.replacedBy[prev.info.ID]
-			for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
-				repl = p.replacedBy[repl.info.ID]
-			}
-			if p.isActiveLocked(repl) {
-				p.setBindingLocked(key, repl, time.Now())
-				info := repl.info
-				info.Active = true
-				info.ActiveConns = repl.refs.Load()
-				return info, true, nil
+			if key != "" {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
+					info := b.sess.info
+					info.Active = true
+					info.ActiveConns = b.sess.refs.Load()
+					return info, true, nil
+				}
+				repl := p.replacedBy[prev.info.ID]
+				for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
+					repl = p.replacedBy[repl.info.ID]
+				}
+				if p.isActiveLocked(repl) {
+					p.setBindingLocked(key, repl, time.Now())
+					info := repl.info
+					info.Active = true
+					info.ActiveConns = repl.refs.Load()
+					return info, true, nil
+				}
 			}
 			return f.info, true, nil
 		}
@@ -2142,6 +2205,9 @@ func (p *Pool) recordQuotaCooldownsLocked(prev *sessionState, now time.Time) {
 	}
 	if prev.info.EgressV6 != "" {
 		p.coolLocked("v6:"+v6Prefix64(prev.info.EgressV6), 30*time.Minute, now)
+		if prev.upstream == "" {
+			p.coolLocked("localv6:"+v6Prefix64(prev.info.EgressV6), 30*time.Minute, now)
+		}
 	}
 }
 
@@ -2174,8 +2240,15 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 			repl = b.sess
 		}
 		if !p.isActiveLocked(repl) {
-			return SessionInfo{}, false, errClosed
+			repl = p.pickLeastLoadedLocked()
 		}
+		if !p.isActiveLocked(repl) {
+			return SessionInfo{}, false, fmt.Errorf("no ready sessions")
+		}
+		if key != "" {
+			p.setBindingLocked(key, repl, time.Now())
+		}
+		p.replacedBy[prev.info.ID] = repl
 		info := repl.info
 		info.Active = true
 		info.ActiveConns = repl.refs.Load()
@@ -2254,13 +2327,51 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 		p.closeSession(cand)
 		return SessionInfo{}, false, errClosed
 	}
-	if ctx.Err() != nil || (prev != nil && !p.isActiveLocked(prev)) || !usable(cand) {
+	if ctx.Err() != nil || !usable(cand) {
 		p.mu.Unlock()
 		p.closeSession(cand)
 		if ctx.Err() != nil {
 			return SessionInfo{}, false, ctx.Err()
 		}
-		return SessionInfo{}, false, errClosed
+		return SessionInfo{}, false, fmt.Errorf("replacement session unusable")
+	}
+	if prev != nil && !p.isActiveLocked(prev) {
+		nowAfter := time.Now()
+		if len(p.active) < p.maxActive {
+			cand.lastUsed.Store(nowAfter.UnixNano())
+			p.active = append(p.active, cand)
+			if key != "" {
+				p.setBindingLocked(key, cand, nowAfter)
+			}
+			p.replacedBy[prev.info.ID] = cand
+			info := cand.info
+			info.Active = true
+			info.ActiveConns = cand.refs.Load()
+			p.mu.Unlock()
+			return info, true, nil
+		}
+		repl := p.replacedBy[prev.info.ID]
+		for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
+			repl = p.replacedBy[repl.info.ID]
+		}
+		if !p.isActiveLocked(repl) {
+			repl = p.pickLeastLoadedLocked()
+		}
+		if p.isActiveLocked(repl) {
+			if key != "" {
+				p.setBindingLocked(key, repl, nowAfter)
+			}
+			p.replacedBy[prev.info.ID] = repl
+			info := repl.info
+			info.Active = true
+			info.ActiveConns = repl.refs.Load()
+			p.mu.Unlock()
+			p.closeSession(cand)
+			return info, true, nil
+		}
+		p.mu.Unlock()
+		p.closeSession(cand)
+		return SessionInfo{}, false, fmt.Errorf("no ready sessions")
 	}
 	replaced := false
 	for i, s := range p.active {
@@ -2495,6 +2606,22 @@ func (p *Pool) closeSession(s *sessionState) {
 		if x == s {
 			p.standby = append(p.standby[:i], p.standby[i+1:]...)
 			break
+		}
+	}
+	for id, target := range p.replacedBy {
+		if target == s {
+			delete(p.replacedBy, id)
+		}
+	}
+	if len(p.replacedBy) > 256 {
+		for id, target := range p.replacedBy {
+			cur := target
+			for hops := 0; hops < 16 && cur != nil && !p.isActiveLocked(cur); hops++ {
+				cur = p.replacedBy[cur.info.ID]
+			}
+			if !p.isActiveLocked(cur) {
+				delete(p.replacedBy, id)
+			}
 		}
 	}
 	p.mu.Unlock()

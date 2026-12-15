@@ -53,12 +53,18 @@ func watchSignals(ctx context.Context, cmd *exec.Cmd, _ bool) func() {
 	go func() {
 		defer close(exited)
 		interrupts := 0
+		var lastInterrupt time.Time
 		for {
 			select {
 			case <-done:
 				return
 			case sig := <-sigCh:
 				if sig == os.Interrupt {
+					now := time.Now()
+					if lastInterrupt.IsZero() || now.Sub(lastInterrupt) > 5*time.Second {
+						interrupts = 0
+					}
+					lastInterrupt = now
 					interrupts++
 					if interrupts == 1 {
 						if err := sendCtrlBreak(cmd.Process); err == nil {

@@ -95,12 +95,18 @@ func watchSignals(ctx context.Context, cmd *exec.Cmd, usePGID bool) func() {
 	go func() {
 		defer close(exited)
 		interrupts := 0
+		var lastInterrupt time.Time
 		for {
 			select {
 			case <-done:
 				return
 			case sig := <-sigCh:
 				if sig == syscall.SIGINT {
+					now := time.Now()
+					if lastInterrupt.IsZero() || now.Sub(lastInterrupt) > 5*time.Second {
+						interrupts = 0
+					}
+					lastInterrupt = now
 					interrupts++
 					if !usePGID && interrupts == 1 {
 						// Foreground TTY group already receives SIGINT from the kernel.

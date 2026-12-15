@@ -189,15 +189,15 @@ func TestDialRecoveryAfterSessionFailure(t *testing.T) {
 	if second == nil || second == first {
 		t.Fatalf("current after recovery = %v, want new session", second)
 	}
-	if first.refs.Load() != 1 || second.refs.Load() != 1 {
-		t.Fatalf("refs before release = old %d new %d, want 1/1", first.refs.Load(), second.refs.Load())
+	if first.refs.Load() != 0 || second.refs.Load() != 1 {
+		t.Fatalf("refs before release = old %d new %d, want 0/1", first.refs.Load(), second.refs.Load())
 	}
-	if created[0].closed.Load() {
-		t.Fatal("old session closed before release")
+	if !created[0].closed.Load() {
+		t.Fatal("expected old session closed immediately after recovery release")
 	}
 	st := p.Status()
-	if len(st) != 2 || st[0].Active || st[0].ActiveConns != 1 || !st[1].Active || st[1].ActiveConns != 1 {
-		t.Fatalf("Status before release = %+v, want draining old (1 conn) + active new (1 conn)", st)
+	if len(st) != 1 || !st[0].Active || st[0].ActiveConns != 1 {
+		t.Fatalf("Status before release = %+v, want single active new (1 conn)", st)
 	}
 	release()
 	release() // idempotent
@@ -1145,5 +1145,91 @@ func TestCoalescedQuotaRotateRecordsCooldowns(t *testing.T) {
 	}
 	if !p.isV6CooledDown(s1.info.EgressV6) {
 		t.Fatalf("expected coalesced quota rotate to record v6 cooldown for %s", s1.info.EgressV6)
+	}
+}
+
+func TestAcquireForReleasesFailedPrimaryImmediatelyOnAltRecovery(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	d1 := &fakeDialer{ep: "e1"}
+	d1.failNext.Store(1)
+	d2 := &fakeDialer{ep: "e2"}
+	s1 := &sessionState{info: SessionInfo{ID: 60, EgressV6: "2a09:bac1:60::1"}, dialer: d1}
+	s2 := &sessionState{info: SessionInfo{ID: 61, EgressV6: "2a09:bac1:61::1"}, dialer: d2}
+
+	p.mu.Lock()
+	p.active = []*sessionState{s1, s2}
+	p.setKeyedBindingLocked("ses_rec", s1, time.Now())
+	p.mu.Unlock()
+
+	dial, release, err := p.AcquireFor(context.Background(), "ses_rec")
+	if err != nil {
+		t.Fatalf("AcquireFor failed: %v", err)
+	}
+	conn, err := dial(context.Background(), "tcp", "api.example.com:443")
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	_ = conn.Close()
+	if s1.refs.Load() != 0 {
+		t.Fatalf("s1.refs = %d immediately after alt recovery, want 0", s1.refs.Load())
+	}
+	if s2.refs.Load() != 1 {
+		t.Fatalf("s2.refs = %d before release(), want 1", s2.refs.Load())
+	}
+	release()
+	if s1.refs.Load() != 0 || s2.refs.Load() != 0 {
+		t.Fatalf("refs after release: s1=%d s2=%d, want 0/0", s1.refs.Load(), s2.refs.Load())
+	}
+}
+
+func TestPutBindingLockedBoundsMapAt2048(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 70}, dialer: &fakeDialer{ep: "e1"}}
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	base := time.Now()
+	for i := 0; i < 2100; i++ {
+		p.setKeyedBindingLocked(fmt.Sprintf("k-%04d", i), s1, base.Add(time.Duration(i)*time.Millisecond))
+	}
+	n := len(p.bindings)
+	p.mu.Unlock()
+	if n >= 2048 {
+		t.Fatalf("len(p.bindings) = %d, want < 2048", n)
+	}
+}
+
+func TestMaintainOnceStaleSwapRemapsBindingsAndReplacedBy(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	old := time.Now().Add(-45 * time.Minute)
+	sOld := &sessionState{info: SessionInfo{ID: 80, CreatedAt: old, EgressV6: "2a09:bac1:80::1"}, dialer: &fakeDialer{ep: "old"}}
+	sOld.lastUsed.Store(time.Now().Add(-15 * time.Minute).UnixNano())
+	sSB := &sessionState{info: SessionInfo{ID: 81, CreatedAt: time.Now(), EgressV6: "2a09:bac1:81::1"}, dialer: &fakeDialer{ep: "sb"}}
+
+	p.mu.Lock()
+	p.active = []*sessionState{sOld}
+	p.standby = []*sessionState{sSB}
+	p.setKeyedBindingLocked("ses_stale", sOld, time.Now())
+	p.mu.Unlock()
+
+	p.maintainOnce()
+
+	p.mu.Lock()
+	b := p.bindings["ses_stale"]
+	repl := p.replacedBy[sOld.info.ID]
+	p.mu.Unlock()
+	if b.sess != sSB || !b.keyed {
+		t.Fatalf("binding = %+v, want sess=sSB keyed=true", b)
+	}
+	if repl != sSB {
+		t.Fatalf("replacedBy[%d] = %v, want sSB", sOld.info.ID, repl)
 	}
 }

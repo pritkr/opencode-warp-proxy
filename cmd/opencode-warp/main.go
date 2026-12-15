@@ -993,11 +993,23 @@ func watchStatus() int {
 	defer ticker.Stop()
 
 	printOnce := func() {
+		if ctx.Err() != nil {
+			return
+		}
 		ts := time.Now().Format("15:04:05")
-		st, err := control.GetStatus(config.ControlAddr())
+		tickCtx, tickCancel := context.WithTimeout(ctx, 2*time.Second)
+		st, err := control.GetStatusContext(tickCtx, config.ControlAddr())
+		tickCancel()
+		if ctx.Err() != nil {
+			return
+		}
 		var line string
 		if err != nil {
-			line = fmt.Sprintf("stopped (%v)", err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				line = "slow (control status timed out)"
+			} else {
+				line = fmt.Sprintf("stopped (%v)", err)
+			}
 		} else {
 			var active string
 			for _, s := range st.Sessions {

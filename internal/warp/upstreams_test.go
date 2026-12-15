@@ -79,7 +79,9 @@ func TestTieredEscalationAndUpstreamQuarantine(t *testing.T) {
 	p.mu.Lock()
 	now := time.Now()
 	p.coolLocked("v6:"+v6Prefix64("2a09:bac1:1::1"), time.Minute, now)
+	p.coolLocked("localv6:"+v6Prefix64("2a09:bac1:1::1"), time.Minute, now)
 	p.coolLocked("v6:"+v6Prefix64("2a09:bac5:1::1"), time.Minute, now)
+	p.coolLocked("localv6:"+v6Prefix64("2a09:bac5:1::1"), time.Minute, now)
 	p.chainedEndpoints = []endpoint{
 		{label: "bad(FRA)", transport: "warp-over-proxy", upstream: "socks5://bad:1080", chained: true},
 		{label: "good(SIN)", transport: "warp-over-proxy", upstream: "socks5://good:1080", chained: true},

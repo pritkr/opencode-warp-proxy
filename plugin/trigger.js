@@ -108,12 +108,31 @@ function rekeyProject(proj, key) {
   return crypto.createHmac("sha256", salt).update(proj).digest("hex");
 }
 
+let serviceProxyCache = { at: 0, val: "" };
+
+function serviceProxyFromConfig() {
+  const now = Date.now();
+  if (now - serviceProxyCache.at < 5000) return serviceProxyCache.val;
+  serviceProxyCache.at = now;
+  try {
+    const cfgDir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+    const raw = fs.readFileSync(path.join(cfgDir, "opencode", "service.json"), "utf8");
+    const env = JSON.parse(raw)?.env;
+    const val = env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || "";
+    serviceProxyCache.val = typeof val === "string" ? val : "";
+  } catch {
+    serviceProxyCache.val = "";
+  }
+  return serviceProxyCache.val;
+}
+
 function localProxyAuthority() {
   const raw =
     process.env.HTTPS_PROXY ||
     process.env.https_proxy ||
     process.env.HTTP_PROXY ||
     process.env.http_proxy ||
+    serviceProxyFromConfig() ||
     "";
   if (!raw) return "";
   try {
@@ -180,9 +199,13 @@ function auditLog(msg) {
   } catch {}
 }
 
-function claimResumeSlot(sessionID, now) {
+function resumeLockPath(sessionID) {
   const safeId = String(sessionID).replace(/[^a-zA-Z0-9_-]/g, "_");
-  const lockPath = path.join(os.tmpdir(), `opencode-warp-resume-${safeId}.lock`);
+  return path.join(os.tmpdir(), `opencode-warp-resume-${safeId}.lock`);
+}
+
+function claimResumeSlot(sessionID, now) {
+  const lockPath = resumeLockPath(sessionID);
   const mtxPath = `${lockPath}.mtx`;
   try {
     const mfd = fs.openSync(mtxPath, "wx", 0o600);
@@ -204,11 +227,27 @@ function claimResumeSlot(sessionID, now) {
       ts = Number(fs.readFileSync(lockPath, "utf8")) || 0;
     } catch {}
     if (ts && now - ts < RESUME_COOLDOWN_MS) return false;
-    fs.writeFileSync(lockPath, String(now));
+    fs.writeFileSync(lockPath, String(now), { mode: 0o600 });
     return true;
   } catch {
     return false;
   } finally {
+    try { fs.unlinkSync(mtxPath); } catch {}
+  }
+}
+
+function clearResumeSlot(sessionID) {
+  const lockPath = resumeLockPath(sessionID);
+  const mtxPath = `${lockPath}.mtx`;
+  try {
+    const mfd = fs.openSync(mtxPath, "wx", 0o600);
+    fs.closeSync(mfd);
+  } catch {
+    return;
+  }
+  try {
+    fs.unlinkSync(lockPath);
+  } catch {} finally {
     try { fs.unlinkSync(mtxPath); } catch {}
   }
 }
@@ -238,17 +277,40 @@ async function controlPost(endpoint, key, signal) {
     url = `http://${addr}${endpoint}`;
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await ORIG_FETCH(url, opts);
-  const text = await res.text().catch(() => "");
-  let reply = {};
-  try { reply = JSON.parse(text); } catch {}
-  return { res, text, reply };
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await ORIG_FETCH(url, opts);
+      const text = await res.text().catch(() => "");
+      let reply = {};
+      try { reply = JSON.parse(text); } catch {}
+      return { res, text, reply };
+    } catch (err) {
+      const msg = String(err?.message || err);
+      const transient = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket connection was closed/i.test(msg);
+      if (!transient || attempt === 3 || signal?.aborted) throw err;
+      await new Promise((r) => setTimeout(r, 15 * (attempt + 1) + Math.floor(Math.random() * 25)));
+    }
+  }
+}
+
+function awaitWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve("failed");
+  let onAbort;
+  const abortPromise = new Promise((resolve) => {
+    onAbort = () => resolve("failed");
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([promise, abortPromise]).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
 }
 
 async function performControlAction(endpoint, reason, key = "", signal) {
+  if (signal?.aborted) return "failed";
   const k = `${endpoint}:${key || "_global"}`;
   const inFlight = SHARED.rotatePromises.get(k);
-  if (inFlight) return inFlight;
+  if (inFlight) return awaitWithAbort(inFlight, signal);
   const now = Date.now();
   const last = SHARED.lastRotateByKey.get(k) || 0;
   if (now - last < DEBOUNCE_MS) return "debounced";
@@ -286,7 +348,7 @@ async function performControlAction(endpoint, reason, key = "", signal) {
     }
   })();
   SHARED.rotatePromises.set(k, p);
-  return p;
+  return awaitWithAbort(p, signal);
 }
 
 function cancelPending(state) {
@@ -335,6 +397,9 @@ function handleEvent(ev, ctx) {
       if (type === "session.execution.succeeded" && state.count && !state.stopped) {
         auditLog(`recovery_ok sid=${sid} attempts=${state.count}`);
       }
+      if (type === "session.execution.succeeded" && !state.sending) {
+        clearResumeSlot(sid);
+      }
       state.stopped = true;
     }
     return;
@@ -367,8 +432,8 @@ function handleEvent(ev, ctx) {
     return;
   }
 
-  const backoff = [0, 300, 750, 1500][Math.min(state.count, 3)];
-  const delay = backoff + Math.floor(Math.random() * 50);
+  const backoff = [0, 50, 150, 350][Math.min(state.count, 3)];
+  const delay = state.count === 0 ? 0 : backoff + Math.floor(Math.random() * 25);
   auditLog(`retry_scheduled sid=${sid} delay_ms=${delay} reason=${isQuota ? "quota" : "transport"}`);
   const resume = async () => {
     if (state.stopped || SHARED.resumeState.get(sid) !== state) return;
@@ -414,11 +479,15 @@ export default {
         await ctx.session.hook("retry", (event) => {
           dispatch({ type: "session.status", data: { ...event, status: { type: "retry" }, error: event?.error ?? event } }, ctx);
         });
-        await ctx.session.hook("model.request", (input) => {
+        await ctx.session.hook("model.request", async (input) => {
           const headers = input?.headers;
           const sessionKey = readExplicitSessionKey(headers);
           const proj = readHeaderValue(headers, "x-opencode-project");
           const key = sessionKey || proj;
+          if (key) {
+            const inFlight = SHARED.rotatePromises.get(`/rotate:${key}`) || SHARED.rotatePromises.get(`/failover:${key}`);
+            if (inFlight) await inFlight.catch(() => {});
+          }
           if (proj && key && SHARED.rekeyedProjects.has(key)) {
             if (!SHARED.origProjectByKey.has(key)) {
               if (SHARED.origProjectByKey.size >= MAX_SESSIONS) {
@@ -434,6 +503,11 @@ export default {
         await ctx.session.hook("http.request", async (input) => {
           const req = input?.request;
           if (!req || input?.response !== undefined) return;
+          const reqKey = readSessionKey(req.headers);
+          if (reqKey) {
+            const inFlight = SHARED.rotatePromises.get(`/rotate:${reqKey}`) || SHARED.rotatePromises.get(`/failover:${reqKey}`);
+            if (inFlight) await inFlight.catch(() => {});
+          }
           const proxy = buildProxyUrl(req.url, req.headers);
           if (!proxy) return;
           try {

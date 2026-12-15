@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -430,10 +431,27 @@ func probeTraceTCP(ctx context.Context, dialTCP tcpDialFunc) (v4, v6, colo, loc 
 	_ = tlsConn.SetDeadline(dl)
 	stopCancel := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
 	defer stopCancel()
-	if _, err := io.WriteString(tlsConn, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: opencode-warp\r\nConnection: close\r\n\r\n"); err != nil {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+	if err != nil {
 		return "", "", "", ""
 	}
-	b, _ := io.ReadAll(io.LimitReader(tlsConn, 8192))
+	req.Header.Set("User-Agent", "opencode-warp")
+	req.Header.Set("Connection", "close")
+	if err := req.Write(tlsConn); err != nil {
+		return "", "", "", ""
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	if err != nil {
+		return "", "", "", ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", ""
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return "", "", "", ""
+	}
 	raw := string(b)
 	v4, v6, colo = parseTrace(raw)
 	return v4, v6, colo, parseTraceLoc(raw)
