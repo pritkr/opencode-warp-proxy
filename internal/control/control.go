@@ -329,12 +329,14 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 				err = fmt.Errorf("rotate panic: %v", rec)
 			}
 		}()
+		rotCtx, rotCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 35*time.Second)
+		defer rotCancel()
 		if failover {
-			resp, err = s.cfg.OnFailover(r.Context(), reqBody.Key)
+			resp, err = s.cfg.OnFailover(rotCtx, reqBody.Key)
 		} else if s.cfg.OnRotateKey != nil {
-			resp, err = s.cfg.OnRotateKey(r.Context(), reqBody.Key)
+			resp, err = s.cfg.OnRotateKey(rotCtx, reqBody.Key)
 		} else if s.cfg.OnRotate != nil {
-			resp, err = s.cfg.OnRotate(r.Context())
+			resp, err = s.cfg.OnRotate(rotCtx)
 		} else {
 			resp = RotateResponse{Rotated: true}
 		}
@@ -445,7 +447,7 @@ func doJSONContext(ctx context.Context, method, addr, path string, out any) erro
 	if method == http.MethodPost {
 		body = bytes.NewReader(nil)
 	}
-	if path == "/rotate" {
+	if path == "/rotate" || path == "/failover" {
 		client.Timeout = 40 * time.Second
 	}
 	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, body)

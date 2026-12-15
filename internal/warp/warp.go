@@ -167,11 +167,11 @@ func (s *sessionState) closeConns() {
 // closeConnsForKey closes tracked tunnels belonging to key (or all tracked
 // tunnels when key is empty) so rotating one session doesn't ECONNRESET
 // sibling sessions sharing the draining slot mid-stream.
-func (s *sessionState) closeConnsForKey(key string) {
+func (s *sessionState) closeConnsForKey(key string) int {
 	s.connMu.Lock()
 	if len(s.conns) == 0 {
 		s.connMu.Unlock()
-		return
+		return 0
 	}
 	var conns []*trackedConn
 	if key == "" {
@@ -192,11 +192,44 @@ func (s *sessionState) closeConnsForKey(key string) {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	return len(conns)
+}
+
+func (s *sessionState) closeOnlyUnkeyedConns() {
+	s.connMu.Lock()
+	if len(s.conns) == 0 {
+		s.connMu.Unlock()
+		return
+	}
+	var conns []*trackedConn
+	for c := range s.conns {
+		if c.key == "" {
+			conns = append(conns, c)
+			delete(s.conns, c)
+		}
+	}
+	s.connMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (s *sessionState) unkeyedConnCount() int {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	n := 0
+	for c := range s.conns {
+		if c.key == "" {
+			n++
+		}
+	}
+	return n
 }
 
 type bindingEntry struct {
 	sess     *sessionState
 	lastSeen time.Time
+	keyed    bool
 }
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
@@ -1405,6 +1438,14 @@ func (p *Pool) maybeScaleUpLocked(selected *sessionState) {
 }
 
 func (p *Pool) setBindingLocked(key string, s *sessionState, now time.Time) {
+	p.putBindingLocked(key, s, now, false)
+}
+
+func (p *Pool) setKeyedBindingLocked(key string, s *sessionState, now time.Time) {
+	p.putBindingLocked(key, s, now, true)
+}
+
+func (p *Pool) putBindingLocked(key string, s *sessionState, now time.Time, keyed bool) {
 	if key == "" || s == nil {
 		return
 	}
@@ -1416,7 +1457,10 @@ func (p *Pool) setBindingLocked(key string, s *sessionState, now time.Time) {
 			}
 		}
 	}
-	p.bindings[key] = bindingEntry{sess: s, lastSeen: now}
+	if prev, ok := p.bindings[key]; ok && prev.keyed {
+		keyed = true
+	}
+	p.bindings[key] = bindingEntry{sess: s, lastSeen: now, keyed: keyed}
 }
 
 // acquireSessionFor selects the sticky slot for key (or least-loaded active
@@ -1436,13 +1480,13 @@ retry:
 	if key != "" {
 		if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
 			chosen = b.sess
-			p.bindings[key] = bindingEntry{sess: chosen, lastSeen: now}
+			p.setKeyedBindingLocked(key, chosen, now)
 		}
 	}
 	if chosen == nil {
 		chosen = p.pickLeastLoadedLocked()
 		if chosen != nil && key != "" {
-			p.setBindingLocked(key, chosen, now)
+			p.setKeyedBindingLocked(key, chosen, now)
 		}
 	}
 	if chosen != nil {
@@ -1461,7 +1505,7 @@ retry:
 	if sb := p.popStandbyLocked(nil); sb != nil {
 		p.active = append(p.active, sb)
 		if key != "" {
-			p.setBindingLocked(key, sb, now)
+			p.setKeyedBindingLocked(key, sb, now)
 		}
 		sb.refs.Add(1)
 		sb.lastUsed.Store(now.UnixNano())
@@ -1498,7 +1542,7 @@ retry:
 	now = time.Now()
 	if cur := p.pickLeastLoadedLocked(); cur != nil {
 		if key != "" {
-			p.setBindingLocked(key, cur, now)
+			p.setKeyedBindingLocked(key, cur, now)
 		}
 		cur.refs.Add(1)
 		cur.lastUsed.Store(now.UnixNano())
@@ -1531,7 +1575,7 @@ retry:
 			cur = nil
 		}
 		if cur != nil {
-			p.setBindingLocked(key, cur, now)
+			p.setKeyedBindingLocked(key, cur, now)
 			cur.refs.Add(1)
 			cur.lastUsed.Store(now.UnixNano())
 		}
@@ -1548,7 +1592,7 @@ retry:
 	}
 	p.active = append(p.active, sess)
 	if key != "" {
-		p.setBindingLocked(key, sess, now)
+		p.setKeyedBindingLocked(key, sess, now)
 	}
 	sess.refs.Add(1)
 	sess.lastUsed.Store(now.UnixNano())
@@ -1682,7 +1726,7 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 			}
 			p.mu.Lock()
 			if b, ok := p.bindings[key]; ok && b.sess == sess && p.isActiveLocked(alt) {
-				p.setBindingLocked(key, alt, time.Now())
+				p.setKeyedBindingLocked(key, alt, time.Now())
 			}
 			p.mu.Unlock()
 			recovered = append(recovered, alt)
@@ -1776,6 +1820,27 @@ func (p *Pool) pickLeastBoundActiveLocked(exclude *sessionState, now time.Time) 
 	return best
 }
 
+func (p *Pool) pickUnkeyedActiveLocked() *sessionState {
+	var best *sessionState
+	bestUnkeyed := 0
+	for _, s := range p.active {
+		if !usable(s) {
+			continue
+		}
+		u := s.unkeyedConnCount()
+		if u == 0 {
+			continue
+		}
+		if best == nil ||
+			(best.upstream != "" && s.upstream == "") ||
+			((best.upstream == "") == (s.upstream == "") && (u > bestUnkeyed || (u == bestUnkeyed && s.refs.Load() > best.refs.Load()))) {
+			best = s
+			bestUnkeyed = u
+		}
+	}
+	return best
+}
+
 func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (SessionInfo, bool, error) {
 	p.mu.Lock()
 	if p.closed {
@@ -1783,28 +1848,21 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 		return SessionInfo{}, false, errClosed
 	}
 	now := time.Now()
-	var target *sessionState
+	var stale []*sessionState
 	if key != "" {
-		// A late notification can refer to a still-open connection on a retired
-		// generation. Never invalidate its healthy replacement on ambiguous evidence.
-		if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
-			var stale []*sessionState
-			for _, s := range p.sessions {
-				if s.draining.Load() && s.hasKey(key) {
-					stale = append(stale, s)
-				}
-			}
-			if len(stale) > 0 {
-				info := b.sess.info
-				info.Active = true
-				info.ActiveConns = b.sess.refs.Load()
-				p.mu.Unlock()
-				for _, s := range stale {
-					s.closeConnsForKey(key)
-				}
-				return info, true, nil
+		for _, s := range p.sessions {
+			if s.draining.Load() && !s.done.Load() && s.hasKey(key) {
+				stale = append(stale, s)
 			}
 		}
+	}
+	closeStale := func() {
+		for _, s := range stale {
+			s.closeConnsForKey(key)
+		}
+	}
+	var target *sessionState
+	if key != "" {
 		if b, ok := p.bindings[key]; ok && b.sess != nil {
 			if !p.isActiveLocked(b.sess) {
 				repl := p.replacedBy[b.sess.info.ID]
@@ -1824,47 +1882,69 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 						info.Active = true
 						info.ActiveConns = chosen.refs.Load()
 						p.mu.Unlock()
+						closeStale()
 						return info, true, nil
 					}
-					p.mu.Unlock()
-					return SessionInfo{}, false, errClosed
+					target = repl
 				}
 			} else {
-				if !quotaHit && p.isActiveLocked(b.sess) && now.Sub(b.sess.info.CreatedAt) < 3*time.Second {
+				// A late notification can refer to a still-open connection on a retired
+				// generation. Never invalidate its healthy replacement when b.sess holds no conns for key.
+				if len(stale) > 0 && !b.sess.hasKey(key) && !p.isSessionCooledLocked(b.sess, now) {
 					info := b.sess.info
 					info.Active = true
 					info.ActiveConns = b.sess.refs.Load()
 					p.mu.Unlock()
+					closeStale()
+					return info, true, nil
+				}
+				if !quotaHit && now.Sub(b.sess.info.CreatedAt) < 3*time.Second {
+					info := b.sess.info
+					info.Active = true
+					info.ActiveConns = b.sess.refs.Load()
+					p.mu.Unlock()
+					closeStale()
 					return info, true, nil
 				}
 				target = b.sess
+				if quotaHit && !b.keyed && !b.sess.hasKey(key) && !b.sess.hasKey("") {
+					if u := p.pickUnkeyedActiveLocked(); u != nil {
+						target = u
+					}
+				}
 			}
 		}
 	}
-	if target == nil && key != "" {
+	if target == nil && key != "" && !quotaHit {
 		p.mu.Unlock()
+		closeStale()
 		return SessionInfo{}, false, fmt.Errorf("no active binding for session")
 	}
 	if target == nil && len(p.active) > 0 {
 		// Unkeyed client (no Proxy-Authorization) or unbound key: prefer
-		// rotating a slot that actually holds open CONNECT tunnels (refs > 0),
-		// preferring local/DEL slots over already-escalated warp-over-proxy slots.
-		var busiest *sessionState
-		for _, s := range p.active {
-			if s.refs.Load() == 0 {
-				continue
+		// rotating a slot that actually holds open unkeyed CONNECT tunnels,
+		// then busiest by refs, preferring local/DEL over escalated upstreams.
+		if u := p.pickUnkeyedActiveLocked(); u != nil {
+			target = u
+		} else {
+			var busiest *sessionState
+			for _, s := range p.active {
+				if s.refs.Load() == 0 {
+					continue
+				}
+				if busiest == nil || (busiest.upstream != "" && s.upstream == "") || ((busiest.upstream == "") == (s.upstream == "") && s.refs.Load() > busiest.refs.Load()) {
+					busiest = s
+				}
 			}
-			if busiest == nil || (busiest.upstream != "" && s.upstream == "") || ((busiest.upstream == "") == (s.upstream == "") && s.refs.Load() > busiest.refs.Load()) {
-				busiest = s
+			if busiest != nil {
+				target = busiest
+			} else {
+				target = p.active[0]
 			}
-		}
-		if busiest != nil {
-			target = busiest
-		} else if target == nil {
-			target = p.active[0]
 		}
 	}
 	p.mu.Unlock()
+	closeStale()
 	return p.rotateSlot(ctx, target, key, quotaHit)
 }
 
@@ -1962,7 +2042,18 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 				info.ActiveConns = b.sess.refs.Load()
 				return info, true, nil
 			}
-			return SessionInfo{}, false, errClosed
+			repl := p.replacedBy[prev.info.ID]
+			for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
+				repl = p.replacedBy[repl.info.ID]
+			}
+			if p.isActiveLocked(repl) {
+				p.setBindingLocked(key, repl, time.Now())
+				info := repl.info
+				info.Active = true
+				info.ActiveConns = repl.refs.Load()
+				return info, true, nil
+			}
+			return f.info, true, nil
 		}
 		return f.info, joined || f.debounced, nil
 	}
@@ -1984,7 +2075,10 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 	if prev != nil && !p.isActiveLocked(prev) {
 		defer p.mu.Unlock()
 		repl := p.replacedBy[prev.info.ID]
-		if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) {
+		for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
+			repl = p.replacedBy[repl.info.ID]
+		}
+		if b, ok := p.bindings[key]; ok && p.isActiveLocked(b.sess) && (repl == nil || b.keyed || b.sess.hasKey(key)) {
 			repl = b.sess
 		}
 		if !p.isActiveLocked(repl) {
@@ -2169,10 +2263,15 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 		// Sever existing keep-alive tunnels ONLY for the rotating key on the
 		// retired slot so sibling sessions finish their in-flight streams cleanly.
 		if quotaHit || key != "" {
-			prev.closeConnsForKey(key)
+			if prev.closeConnsForKey(key) == 0 && quotaHit && key != "" {
+				prev.closeOnlyUnkeyedConns()
+			}
 		}
 	}
 	for _, s := range extraDrain {
+		if key != "" {
+			s.closeConnsForKey(key)
+		}
 		if s.refs.Load() == 0 {
 			p.closeSession(s)
 		}

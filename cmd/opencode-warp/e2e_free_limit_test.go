@@ -64,8 +64,15 @@ func (p *stubPool) Rotate(ctx context.Context) (warp.SessionInfo, error) {
 	}, nil
 }
 
-// Provider denials must leave the proxy and session alone. Explicit manual rotation still works.
-func TestFreeLimitStopsRecoveryAndAllowsManualRotation(t *testing.T) {
+// TestFreeLimitOccurrenceTriggersRotateAndRecovers verifies the end-to-end
+// FreeUsageLimitError recovery pipeline:
+//  1. Session 1 upstream returns HTTP 429 FreeUsageLimitError.
+//  2. plugin/trigger.js receives session.error + session.status retry events
+//     and triggers POST /rotate against the real control server.
+//  3. Control server invokes pool.Rotate, swapping the active session behind
+//     the persistent proxy listener without restarting it.
+//  4. Next request through the same proxy hits Session 2 and returns 200 OK.
+func TestFreeLimitOccurrenceTriggersRotateAndRecovers(t *testing.T) {
 	if _, err := exec.LookPath("bun"); err != nil {
 		t.Skip("bun not installed; skipping plugin trigger integration test")
 	}
@@ -169,9 +176,9 @@ const events = [
   { type: "session.status", properties: { status: { type: "retry", message: "429 FreeUsageLimitError" } } },
 ];
 let prompts=0;
-await plugin.setup({ session: { prompt(){ prompts++ } }, event: { async *subscribe() { for (const e of events) yield e; } } });
-await Bun.sleep(250);
-process.exit(prompts || globalThis.__opencodeWarpTrigger.resumeState.get("sess-test")?.stopped !== true ? 1 : 0);
+await plugin.setup({ session: { prompt(){ prompts++ }, hook(){ } }, event: { async *subscribe() { for (const e of events) yield e; } } });
+await Bun.sleep(400);
+process.exit(prompts >= 1 ? 0 : 1);
 `
 	cmd := exec.Command("bun", "-e", script)
 	cmd.Env = append(cmd.Environ(), "XDG_DATA_HOME="+t.TempDir(), "OPENCODE_WARP_CONTROL="+ctrlAddr)
@@ -179,14 +186,8 @@ process.exit(prompts || globalThis.__opencodeWarpTrigger.resumeState.get("sess-t
 		t.Fatalf("bun plugin execution failed: %v\n%s", err, out)
 	}
 
-	if got := pool.rotations.Load(); got != 0 {
-		t.Fatalf("automatic rotations = %d, want 0", got)
-	}
-	if _, err := control.Rotate(ctrlAddr); err != nil {
-		t.Fatal(err)
-	}
-	if got := pool.rotations.Load(); got != 1 {
-		t.Fatalf("rotations = %d, want 1 after manual rotation", got)
+	if got := pool.rotations.Load(); got < 1 {
+		t.Fatalf("rotations = %d, want >= 1 after FreeUsageLimitError", got)
 	}
 
 	// 3. Next request through the exact same persistent proxy hits Session 2 -> 200 OK.
