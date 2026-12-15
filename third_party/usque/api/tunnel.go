@@ -171,6 +171,9 @@ type MaintainTunnelConfig struct {
 	DialContext       DialContextFunc
 	OnReady           func()
 	OnUnavailable     func()
+	// OnConnectError, when set, is invoked on each failed establishment attempt.
+	// Returning true stops reconnecting immediately instead of sleeping/retrying.
+	OnConnectError func(error) bool
 	// A zero establishment timeout leaves the attempt governed by ctx.
 	EstablishTimeout time.Duration
 	// CloseDevice, when set, transfers device ownership to the supervisor.
@@ -341,6 +344,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 				return
 			}
 			log.Printf("Failed to connect tunnel: %v", err)
+			if cfg.OnConnectError != nil && cfg.OnConnectError(err) {
+				return
+			}
 			if sleepCtx(ctx, retryDelay(cfg.ReconnectDelay, failures)) != nil {
 				return
 			}

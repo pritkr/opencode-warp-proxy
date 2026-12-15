@@ -165,14 +165,9 @@ func TestSetServiceProxy_PreservesKeysAndRemovesAllProxy(t *testing.T) {
 	}
 
 	wantEnv := map[string]string{
-		"HTTP_PROXY":   "http://127.0.0.1:8118",
-		"HTTPS_PROXY":  "http://127.0.0.1:8118",
-		"NO_PROXY":     "localhost,127.0.0.1,::1",
-		"http_proxy":   "http://127.0.0.1:8118",
-		"https_proxy":  "http://127.0.0.1:8118",
-		"no_proxy":     "localhost,127.0.0.1,::1",
-		"CUSTOM_TOKEN": "keep-me",
-		"WEBHOOK_URL":  "https://example.com/hook?x=1&y=2",
+		"OPENCODE_WARP_PROXY": "http://127.0.0.1:8118",
+		"CUSTOM_TOKEN":        "keep-me",
+		"WEBHOOK_URL":         "https://example.com/hook?x=1&y=2",
 	}
 	if !reflect.DeepEqual(env, wantEnv) {
 		t.Fatalf("env = %#v, want %#v", env, wantEnv)
@@ -208,12 +203,7 @@ func TestSetServiceProxy_CreatesMissingFile(t *testing.T) {
 		t.Fatalf("ReadServiceProxy() error: %v", err)
 	}
 	want := map[string]string{
-		"HTTP_PROXY":  "http://127.0.0.1:8118",
-		"HTTPS_PROXY": "http://127.0.0.1:8118",
-		"NO_PROXY":    "localhost,127.0.0.1,::1",
-		"http_proxy":  "http://127.0.0.1:8118",
-		"https_proxy": "http://127.0.0.1:8118",
-		"no_proxy":    "localhost,127.0.0.1,::1",
+		"OPENCODE_WARP_PROXY": "http://127.0.0.1:8118",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ReadServiceProxy() = %#v, want %#v", got, want)
@@ -240,8 +230,8 @@ func TestSetServiceProxy_NormalizationAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadServiceProxy() error: %v", err)
 	}
-	if got["HTTP_PROXY"] != "http://127.0.0.1:8118" {
-		t.Fatalf("HTTP_PROXY = %q, want http://127.0.0.1:8118", got["HTTP_PROXY"])
+	if got["OPENCODE_WARP_PROXY"] != "http://127.0.0.1:8118" {
+		t.Fatalf("OPENCODE_WARP_PROXY = %q, want http://127.0.0.1:8118", got["OPENCODE_WARP_PROXY"])
 	}
 }
 
@@ -292,6 +282,8 @@ func TestClearServiceProxy_RemovesProxyKeysPreservesOthers(t *testing.T) {
 		t.Fatalf("top-level fields clobbered: port=%d password=%q", doc.Port, doc.Password)
 	}
 	wantEnv := map[string]string{
+		"NO_PROXY":  "localhost,127.0.0.1,::1",
+		"no_proxy":  "localhost",
 		"OTHER_ENV": "keep",
 		"PATH":      "/usr/local/bin:/usr/bin",
 	}
@@ -303,8 +295,12 @@ func TestClearServiceProxy_RemovesProxyKeysPreservesOthers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadServiceProxy() after clear error: %v", err)
 	}
-	if len(proxyVars) != 0 {
-		t.Fatalf("ReadServiceProxy() after clear = %#v, want empty", proxyVars)
+	wantProxyAfterClear := map[string]string{
+		"NO_PROXY": "localhost,127.0.0.1,::1",
+		"no_proxy": "localhost",
+	}
+	if !reflect.DeepEqual(proxyVars, wantProxyAfterClear) {
+		t.Fatalf("ReadServiceProxy() after clear = %#v, want %#v", proxyVars, wantProxyAfterClear)
 	}
 
 	assertNoTempFiles(t, dir, "service.json")
@@ -366,6 +362,71 @@ func TestReadServiceProxy_EdgeCases(t *testing.T) {
 	raw, _ := os.ReadFile(badPath)
 	if string(raw) != "{not-json" {
 		t.Fatalf("malformed file was overwritten: %q", raw)
+	}
+}
+
+func TestSetServiceProxy_PreservesCorporateAndSupportsGlobalMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "service.json")
+
+	initial := `{
+  "env": {
+    "HTTPS_PROXY": "http://corp-proxy:3128",
+    "http_proxy": "http://127.0.0.1:8118",
+    "NO_PROXY": "corp.internal",
+    "ALL_PROXY": "socks5://127.0.0.1:40000"
+  }
+}`
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write initial: %v", err)
+	}
+	if err := SetServiceProxy(path, "127.0.0.1:8118"); err != nil {
+		t.Fatalf("SetServiceProxy: %v", err)
+	}
+	got, err := ReadServiceProxy(path)
+	if err != nil {
+		t.Fatalf("ReadServiceProxy: %v", err)
+	}
+	want := map[string]string{
+		"OPENCODE_WARP_PROXY": "http://127.0.0.1:8118",
+		"HTTPS_PROXY":         "http://corp-proxy:3128",
+		"NO_PROXY":            "corp.internal",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("scoped env = %#v, want %#v", got, want)
+	}
+
+	if err := ClearServiceProxy(path); err != nil {
+		t.Fatalf("ClearServiceProxy: %v", err)
+	}
+	got, err = ReadServiceProxy(path)
+	if err != nil {
+		t.Fatalf("ReadServiceProxy after clear: %v", err)
+	}
+	wantAfterClear := map[string]string{
+		"HTTPS_PROXY": "http://corp-proxy:3128",
+		"NO_PROXY":    "corp.internal",
+	}
+	if !reflect.DeepEqual(got, wantAfterClear) {
+		t.Fatalf("after clear = %#v, want %#v", got, wantAfterClear)
+	}
+
+	t.Setenv("OPENCODE_WARP_GLOBAL_PROXY", "1")
+	globalPath := filepath.Join(dir, "global.json")
+	if err := SetServiceProxy(globalPath, "127.0.0.1:8118"); err != nil {
+		t.Fatalf("SetServiceProxy global: %v", err)
+	}
+	gotGlobal, err := ReadServiceProxy(globalPath)
+	if err != nil {
+		t.Fatalf("ReadServiceProxy global: %v", err)
+	}
+	for _, k := range []string{"OPENCODE_WARP_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if gotGlobal[k] != "http://127.0.0.1:8118" {
+			t.Fatalf("global %s = %q, want http://127.0.0.1:8118", k, gotGlobal[k])
+		}
+	}
+	if gotGlobal["NO_PROXY"] != "localhost,127.0.0.1,::1" {
+		t.Fatalf("global NO_PROXY = %q", gotGlobal["NO_PROXY"])
 	}
 }
 

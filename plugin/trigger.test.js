@@ -10,6 +10,7 @@ process.env.HTTPS_PROXY = "http://127.0.0.1:8118";
 process.env.XDG_DATA_HOME = process.env.TMPDIR = process.env.TMP = process.env.TEMP = dir;
 const recoveries = [];
 const rotations = [];
+const rotatePayloads = [];
 process.env.OPENCODE_WARP_CONTROL = join(dir,"control.json");
 await Bun.write(process.env.OPENCODE_WARP_CONTROL, JSON.stringify({addr:"127.0.0.1:8118",token:"test"}));
 globalThis.fetch = async (url, init) => {
@@ -20,8 +21,24 @@ globalThis.fetch = async (url, init) => {
  }
  if (String(url).endsWith("/rotate")) {
    if (rotateFail) return new Response("boom", { status: 500 });
-   rotations.push(JSON.parse(init.body).key);
+   const parsed = JSON.parse(init.body);
+   rotations.push(parsed.key);
+   rotatePayloads.push(parsed);
    return Response.json({rotated:true});
+ }
+ if (url instanceof Request && url.url.includes("inplace-429.example")) {
+   if (http429Count > 0) {
+     http429Count--;
+     return new Response("Free usage limit reached", { status: 429 });
+   }
+   return new Response("ok", { status: 200, headers: { "x-seen-proj": url.headers.get("x-opencode-project") || "" } });
+ }
+ if (url instanceof Request && url.url.includes("inplace-503.example")) {
+   if (http503Count > 0) {
+     http503Count--;
+     return new Response("Service Unavailable", { status: 503 });
+   }
+   return new Response("recovered-503", { status: 200 });
  }
  if (!String(url).endsWith("/failover")) return init;
  recoveries.push(JSON.parse(init.body).key);
@@ -30,8 +47,10 @@ globalThis.fetch = async (url, init) => {
 const { default: plugin } = await import("./trigger.js");
 const timers = new Map();
 const prompts = [];
-let emit, retry, modelReq, httpReq;
+let emit, retry, modelReq, httpReq, aisdkHook;
 let rotateFail = false;
+let http429Count = 0;
+let http503Count = 0;
 await plugin.setup({
   session: {
     prompt: ({ sessionID }) => prompts.push(sessionID),
@@ -39,6 +58,11 @@ await plugin.setup({
       if (name === "retry") retry = handler;
       if (name === "model.request") modelReq = handler;
       if (name === "http.request") httpReq = handler;
+    },
+  },
+  aisdk: {
+    hook: (name, handler) => {
+      if (name === "sdk") aisdkHook = handler;
     },
   },
   event: {
@@ -74,7 +98,7 @@ async function flush() {
 
 test("proxy uses each session header while leaving project identity unchanged", async () => {
   const url = "https://example.com/api";
-  for (const name of ["X-OpenCode-Session", "X-OpenCode-Session-ID", "X-Session-Affinity", "X-Session-ID"]) {
+  for (const name of ["X-OpenCode-Session", "X-OpenCode-Session-ID"]) {
     const raw = { [name]: "ses_A", "x-opencode-project": "original" };
     for (const headers of [raw, new Headers(raw), Object.entries(raw)]) {
       const init = await fetch(url, { headers });
@@ -85,6 +109,11 @@ test("proxy uses each session header while leaving project identity unchanged", 
     expect((await fetch(req)).proxy).toContain("ses_A:");
     expect((await fetch(req, { proxy: "custom" })).proxy).toBe("custom");
   }
+  for (const ignored of ["X-Session-Affinity", "X-Session-ID"]) {
+    const init = await fetch(url, { headers: { [ignored]: "mcp_123" } });
+    expect(init?.proxy).toBeUndefined();
+  }
+  expect((await fetch("https://opencode.ai/v2/cli.json", { headers: { "x-opencode-session": "ses_A" } }))?.proxy).toBeUndefined();
   expect((await fetch(url, { headers: { "x-opencode-project": "project" } })).proxy).toBe("http://project:x@127.0.0.1:8118");
 });
 
@@ -189,4 +218,80 @@ test("http.request rethrows AbortError and quota resume skips prompt when /rotat
     rotateFail = false;
     globalThis.fetch = prevFetch;
   }
+});
+
+test("http.request and aisdk.hook fall back to unkeyed proxy, and project-only rekey preserves original key", async () => {
+  const unkeyedHttp = { request: new Request("https://api.example.com/v1/chat") };
+  await httpReq(unkeyedHttp);
+  expect(unkeyedHttp.response.proxy).toBe("http://127.0.0.1:8118");
+
+  const opts = { fetch: async (u, init) => init };
+  aisdkHook({ options: opts });
+  const sdkInit = await opts.fetch("https://api.anthropic.com/v1/messages", {});
+  expect(sdkInit.proxy).toBe("http://127.0.0.1:8118");
+  const cliInit = await opts.fetch("https://opencode.ai/v2/cli.json/", {});
+  expect(cliInit?.proxy).toBeUndefined();
+  const nonOpencodeCli = await opts.fetch("https://api.example.com/v2/cli.json", {});
+  expect(nonOpencodeCli.proxy).toBe("http://127.0.0.1:8118");
+  const fakeLoopback = await fetch("https://127.attacker.example/v1/chat", { headers: { "x-opencode-session": "ses_loop" } });
+  expect(fakeLoopback.proxy).toBe("http://ses_loop:x@127.0.0.1:8118");
+
+  await event("proj_only", "session.error", { message: "429 Too Many Requests" });
+  await flush();
+  const hdrs = new Headers({ "x-opencode-project": "proj_only" });
+  await modelReq({ headers: hdrs });
+  const hashed = hdrs.get("x-opencode-project");
+  expect(hashed).toMatch(/^[0-9a-f]{64}$/);
+  const reqWithHashed = { request: new Request("https://api.example.com/v1/chat", { headers: hdrs }) };
+  await httpReq(reqWithHashed);
+  expect(reqWithHashed.response.proxy).toBe("http://proj_only:x@127.0.0.1:8118");
+});
+
+test("http.request transparently rotates, rekeys, and retries 429 in-place", async () => {
+  const before = rotations.length;
+  http429Count = 1;
+  const input = {
+    request: new Request("https://inplace-429.example/v1/messages", {
+      method: "POST",
+      headers: { "x-opencode-session": "ses_inplace", "x-opencode-project": "proj_inplace" },
+      body: JSON.stringify({ hello: "world" }),
+    }),
+  };
+  await httpReq(input);
+  expect(input.response.status).toBe(200);
+  expect(rotations.slice(before)).toEqual(["ses_inplace"]);
+  const seenProj = input.response.headers.get("x-seen-proj");
+  expect(seenProj).toMatch(/^[0-9a-f]{64}$/);
+  expect(seenProj).not.toBe("proj_inplace");
+});
+
+test("http.request bypasses 250ms debounce on back-to-back 429s and retries 503 via /failover", async () => {
+  const beforeRot = rotatePayloads.length;
+  http429Count = 2;
+  const input429 = {
+    request: new Request("https://inplace-429.example/v1/messages", {
+      method: "POST",
+      headers: { "x-opencode-session": "ses_back2back", "x-opencode-project": "proj_b2b" },
+      body: JSON.stringify({ turn: 1 }),
+    }),
+  };
+  await httpReq(input429);
+  expect(input429.response.status).toBe(200);
+  const sent = rotatePayloads.slice(beforeRot);
+  expect(sent.length).toBe(2);
+  expect(sent[0]).toEqual({ key: "ses_back2back" });
+  expect(sent[1]).toEqual({ key: "ses_back2back", force: true });
+
+  const beforeFail = recoveries.length;
+  http503Count = 1;
+  const input503 = {
+    request: new Request("https://inplace-503.example/v1/messages", {
+      method: "POST",
+      headers: { "x-opencode-session": "ses_503" },
+      body: JSON.stringify({ turn: 2 }),
+    }),
+  };
+  await httpReq(input503);
+  expect(input503.response.status).toBe(200);
+  expect(recoveries.slice(beforeFail)).toEqual(["ses_503"]);
 });

@@ -95,6 +95,7 @@ type Status struct {
 type RotateResponse struct {
 	Rotated   bool   `json:"rotated"`
 	Debounced bool   `json:"debounced,omitempty"`
+	Failed    bool   `json:"failed,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
 	Message   string `json:"message,omitempty"`
 }
@@ -136,13 +137,25 @@ type Server struct {
 
 	mu              sync.Mutex
 	stopOnce        sync.Once
-	rotatingKeys    map[string]bool
-	lastRotateByKey map[string]time.Time
+	inflightRotates map[string]*controlRotateFlight
+	lastRotateByKey map[string]lastRotateEntry
 	rotations       int64
 	lastRotate      time.Time
 
 	closeOnce sync.Once
 	cleanup   func()
+}
+
+type controlRotateFlight struct {
+	done chan struct{}
+	resp RotateResponse
+	err  error
+}
+
+type lastRotateEntry struct {
+	at     time.Time
+	failed bool
+	errMsg string
 }
 
 // DefaultAddr returns the default platform-specific control endpoint path.
@@ -191,8 +204,8 @@ func NewServer(addr string, cfg Config) (*Server, error) {
 		startedAt:       time.Now(),
 		ln:              ln,
 		cleanup:         cleanup,
-		rotatingKeys:    make(map[string]bool),
-		lastRotateByKey: make(map[string]time.Time),
+		inflightRotates: make(map[string]*controlRotateFlight),
+		lastRotateByKey: make(map[string]lastRotateEntry),
 	}
 
 	mux := http.NewServeMux()
@@ -205,6 +218,7 @@ func NewServer(addr string, cfg Config) (*Server, error) {
 		Handler:           s.authMiddleware(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       5 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 
 	go func() {
@@ -277,7 +291,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type rotateRequest struct {
-	Key string `json:"key,omitempty"`
+	Key   string `json:"key,omitempty"`
+	Force bool   `json:"force,omitempty"`
 }
 
 func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
@@ -296,7 +311,7 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 		reqBody.Key = strings.TrimSpace(reqBody.Key)
 	}
 	failover := r.URL.Path == "/failover"
-	if failover && (reqBody.Key == "" || s.cfg.OnFailover == nil) {
+	if failover && s.cfg.OnFailover == nil {
 		http.Error(w, "session failover unavailable", http.StatusBadRequest)
 		return
 	}
@@ -308,9 +323,41 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	now := time.Now()
-	last := s.lastRotateByKey[debounceKey]
-	if s.rotatingKeys[debounceKey] || (s.cooldown > 0 && !last.IsZero() && now.Sub(last) < s.cooldown) {
+	if flight := s.inflightRotates[debounceKey]; flight != nil {
 		s.mu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": flight.err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, RotateResponse{
+				Rotated:   false,
+				Debounced: true,
+				SessionID: flight.resp.SessionID,
+				Message:   flight.resp.Message,
+			})
+		case <-r.Context().Done():
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": r.Context().Err().Error()})
+		}
+		return
+	}
+	last := s.lastRotateByKey[debounceKey]
+	if !reqBody.Force && s.cooldown > 0 && !last.at.IsZero() && now.Sub(last.at) < s.cooldown {
+		s.mu.Unlock()
+		if last.failed {
+			msg := last.errMsg
+			if msg == "" {
+				msg = "rotation recently failed"
+			}
+			writeJSON(w, http.StatusOK, RotateResponse{
+				Rotated:   false,
+				Debounced: true,
+				Failed:    true,
+				Message:   msg,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, RotateResponse{
 			Rotated:   false,
 			Debounced: true,
@@ -318,7 +365,8 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	s.rotatingKeys[debounceKey] = true
+	flight := &controlRotateFlight{done: make(chan struct{})}
+	s.inflightRotates[debounceKey] = flight
 	s.mu.Unlock()
 
 	var (
@@ -344,15 +392,24 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	flight.resp = resp
+	flight.err = err
+
 	s.mu.Lock()
-	delete(s.rotatingKeys, debounceKey)
+	delete(s.inflightRotates, debounceKey)
+	close(flight.done)
 	// Stamp every attempt (including errors/panics) so a failing rotate
-	// path cannot be hammered without cooldown.
+	// path cannot be hammered without cooldown, while preserving failure status
+	// so callers never mistake a cooled-down failure for a successful debounce.
 	nowDone := time.Now()
-	s.lastRotateByKey[debounceKey] = nowDone
+	entry := lastRotateEntry{at: nowDone, failed: err != nil}
+	if err != nil {
+		entry.errMsg = err.Error()
+	}
+	s.lastRotateByKey[debounceKey] = entry
 	if len(s.lastRotateByKey) > 1024 {
-		for k, t := range s.lastRotateByKey {
-			if nowDone.Sub(t) > s.cooldown*4 {
+		for k, e := range s.lastRotateByKey {
+			if nowDone.Sub(e.at) > s.cooldown*4 {
 				delete(s.lastRotateByKey, k)
 			}
 		}
@@ -360,8 +417,6 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	if err == nil && resp.Rotated {
 		s.lastRotate = nowDone
 		s.rotations++
-	} else if err != nil {
-		s.lastRotate = nowDone
 	}
 	s.mu.Unlock()
 

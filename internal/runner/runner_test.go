@@ -19,9 +19,9 @@ func TestBuildEnvInjectsProxyAndStripsForbiddenVars(t *testing.T) {
 		"all_proxy=socks5://127.0.0.1:1080",
 		"DO_NOT_TRACK=1",
 		"OTEL_SDK_DISABLED=true",
-		"HTTP_PROXY=http://stale:9999",
-		"http_proxy=http://stale:9999",
-		"HTTPS_PROXY=http://stale:9999",
+		"HTTP_PROXY=http://127.0.0.1:9999",
+		"http_proxy=http://127.0.0.1:9999",
+		"HTTPS_PROXY=http://corp:3128",
 		"NO_PROXY=example.com",
 		"KEEP_ME=hello",
 	}
@@ -36,23 +36,70 @@ func TestBuildEnvInjectsProxyAndStripsForbiddenVars(t *testing.T) {
 		envMap[k] = v
 	}
 
-	for _, banned := range []string{"ALL_PROXY", "all_proxy"} {
+	for _, banned := range []string{"ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"} {
 		if val, exists := envMap[banned]; exists {
 			t.Fatalf("expected %s to be stripped, got %q", banned, val)
 		}
 	}
 
-	if envMap["HTTP_PROXY"] != "http://127.0.0.1:8118" || envMap["http_proxy"] != "http://127.0.0.1:8118" {
-		t.Fatalf("HTTP_PROXY/http_proxy = %q / %q, want http://127.0.0.1:8118", envMap["HTTP_PROXY"], envMap["http_proxy"])
+	if envMap["OPENCODE_WARP_PROXY"] != "http://127.0.0.1:8118" {
+		t.Fatalf("OPENCODE_WARP_PROXY = %q, want http://127.0.0.1:8118", envMap["OPENCODE_WARP_PROXY"])
 	}
-	if envMap["HTTPS_PROXY"] != "http://127.0.0.1:8118" || envMap["https_proxy"] != "http://127.0.0.1:8118" {
-		t.Fatalf("HTTPS_PROXY/https_proxy = %q / %q, want http://127.0.0.1:8118", envMap["HTTPS_PROXY"], envMap["https_proxy"])
+	if envMap["HTTPS_PROXY"] != "http://corp:3128" {
+		t.Fatalf("HTTPS_PROXY = %q, want non-loopback corporate proxy preserved", envMap["HTTPS_PROXY"])
 	}
-	if envMap["NO_PROXY"] != "localhost,127.0.0.1,::1,example.com" || envMap["no_proxy"] != "localhost,127.0.0.1,::1,example.com" {
-		t.Fatalf("NO_PROXY/no_proxy = %q / %q, want localhost,127.0.0.1,::1,example.com", envMap["NO_PROXY"], envMap["no_proxy"])
+	if envMap["NO_PROXY"] != "example.com" {
+		t.Fatalf("NO_PROXY = %q, want example.com", envMap["NO_PROXY"])
 	}
 	if envMap["KEEP_ME"] != "hello" {
 		t.Fatalf("KEEP_ME = %q, want hello", envMap["KEEP_ME"])
+	}
+}
+
+func TestIsLoopbackProxyValue(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"http://127.0.0.1:8118", true},
+		{"http://localhost:8118", true},
+		{"http://sub.localhost.:8118", true},
+		{"http://[::1]:8118", true},
+		{"::1", true},
+		{"::1:1080", false}, // ambiguous host:port without brackets
+		{"[::1]:1080", true},
+		{"http://corp-proxy:3128", false},
+		{"", false},
+	} {
+		if got := IsLoopbackProxyValue(tc.in); got != tc.want {
+			t.Fatalf("IsLoopbackProxyValue(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestBuildEnvGlobalProxyMode(t *testing.T) {
+	base := []string{
+		"OPENCODE_WARP_GLOBAL_PROXY=1",
+		"NO_PROXY=example.com",
+		"ALL_PROXY=socks5://127.0.0.1:1080",
+	}
+	got := BuildEnv(base, "127.0.0.1:8118")
+	envMap := make(map[string]string, len(got))
+	for _, entry := range got {
+		k, v, _ := strings.Cut(entry, "=")
+		envMap[k] = v
+	}
+	if envMap["OPENCODE_WARP_PROXY"] != "http://127.0.0.1:8118" {
+		t.Fatalf("OPENCODE_WARP_PROXY = %q", envMap["OPENCODE_WARP_PROXY"])
+	}
+	if envMap["HTTPS_PROXY"] != "http://127.0.0.1:8118" || envMap["HTTP_PROXY"] != "http://127.0.0.1:8118" {
+		t.Fatalf("HTTPS_PROXY/HTTP_PROXY = %q / %q", envMap["HTTPS_PROXY"], envMap["HTTP_PROXY"])
+	}
+	if envMap["NO_PROXY"] != "localhost,127.0.0.1,::1,example.com" {
+		t.Fatalf("NO_PROXY = %q", envMap["NO_PROXY"])
+	}
+	if _, exists := envMap["ALL_PROXY"]; exists {
+		t.Fatalf("ALL_PROXY should be stripped")
 	}
 }
 
@@ -86,9 +133,8 @@ func TestRunProcessSubprocessEnvAndExitCode(t *testing.T) {
 
 	out := stdout.String()
 	for _, want := range []string{
-		"HTTP_PROXY=http://127.0.0.1:8118",
-		"HTTPS_PROXY=http://127.0.0.1:8118",
-		"NO_PROXY=localhost,127.0.0.1,::1",
+		"HTTP_PROXY=<unset>",
+		"HTTPS_PROXY=<unset>",
 		"ALL_PROXY=<unset>",
 		"DO_NOT_TRACK=1",
 		"OTEL_SDK_DISABLED=true",

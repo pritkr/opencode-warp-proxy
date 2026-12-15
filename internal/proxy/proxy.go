@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,7 @@ type FailoverPool interface {
 type Server struct {
 	pool        Pool
 	addr        string
+	warpHosts   []string
 	dialTimeout time.Duration
 	dialSlots   chan struct{}
 	baseCtx     context.Context
@@ -75,6 +77,7 @@ func New(pool Pool, addr string) *Server {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
 		pool:       pool,
+		warpHosts:  parseWarpHosts(os.Getenv("OPENCODE_WARP_HOSTS")),
 		dialSlots:  make(chan struct{}, maxPendingDials),
 		addr:       addr,
 		baseCtx:    baseCtx,
@@ -322,9 +325,6 @@ func isLocalTargetDNSError(err error, target string) bool {
 	if err == nil {
 		return false
 	}
-	if strings.Contains(err.Error(), "DNS resolution failed") {
-		return true
-	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 		host, _, splitErr := net.SplitHostPort(target)
@@ -341,7 +341,7 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 	if timeout <= 0 {
 		timeout = defaultDialTimeout
 	}
-	if bypass(target) {
+	if bypass(target) || !s.shouldWarpTarget(target) {
 		d := net.Dialer{Timeout: timeout}
 		conn, err := d.DialContext(ctx, "tcp", target)
 		return conn, nil, err
@@ -384,6 +384,64 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
 	}
+}
+
+func parseWarpHosts(raw string) []string {
+	var hosts []string
+	for _, part := range strings.Split(raw, ",") {
+		h := strings.TrimSpace(part)
+		if h == "" {
+			continue
+		}
+		if h == "*" {
+			return nil
+		}
+		if strings.Contains(h, "://") {
+			if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+				h = u.Hostname()
+			}
+		} else if host, _, err := net.SplitHostPort(h); err == nil {
+			h = host
+		}
+		h = strings.Trim(strings.ToLower(h), "[]")
+		if i := strings.IndexByte(h, '%'); i >= 0 {
+			h = h[:i]
+		}
+		h = strings.TrimRight(h, ".")
+		h = strings.TrimPrefix(h, "*.")
+		h = strings.TrimLeft(h, ".")
+		if h == "*" {
+			return nil
+		}
+		if h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
+}
+
+func (s *Server) shouldWarpTarget(target string) bool {
+	if len(s.warpHosts) == 0 {
+		return true
+	}
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		host = target
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	host = strings.TrimRight(host, ".")
+	if host == "" {
+		return false
+	}
+	for _, allowed := range s.warpHosts {
+		if host == allowed || strings.HasSuffix(host, "."+allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 func closeDial(conn net.Conn, release func()) {

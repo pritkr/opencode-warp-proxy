@@ -79,3 +79,34 @@ func TestInstallServiceProxyPreservesNewOwner(t *testing.T) {
 		t.Fatal("old cleanup modified newer configuration")
 	}
 }
+
+func TestInstallServiceProxyPreservesExistingNoProxyLocalhostOnRestore(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_GLOBAL_PROXY", "")
+	path := filepath.Join(t.TempDir(), "service.json")
+	if err := os.WriteFile(path, []byte(`{"env":{"NO_PROXY":"localhost","no_proxy":"127.0.0.1","KEEP":"1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restore, err := InstallServiceProxy(path, "127.0.0.1:8118")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(root["env"], &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"NO_PROXY": "localhost", "no_proxy": "127.0.0.1", "KEEP": "1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("restored env = %#v, want %#v", got, want)
+	}
+}

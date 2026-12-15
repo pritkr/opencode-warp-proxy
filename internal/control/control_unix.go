@@ -4,6 +4,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -60,6 +61,11 @@ func listenControl(addr string) (net.Listener, string, func(), error) {
 			_ = conn.Close()
 			return nil, "", nil, fmt.Errorf("control socket already in use: %s", addr)
 		}
+		// Only unlink a socket when the kernel confirms no listener is bound
+		// (ECONNREFUSED). Timeouts or EAGAIN indicate a busy live daemon.
+		if !errors.Is(dialErr, syscall.ECONNREFUSED) && !os.IsNotExist(dialErr) {
+			return nil, "", nil, fmt.Errorf("control socket busy or unreachable (%s): %w", addr, dialErr)
+		}
 		if idErr == nil {
 			if curID, statErr := socketFileIdentity(addr); statErr == nil && curID != id {
 				return nil, "", nil, fmt.Errorf("control socket already in use: %s", addr)
@@ -73,6 +79,11 @@ func listenControl(addr string) (net.Listener, string, func(), error) {
 	ln, err := net.Listen("unix", addr)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("listen unix %s: %w", addr, err)
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		// Disable stdlib unconditional unlink on Close so removeSocketIfUnchanged
+		// owns cleanup and can never delete a successor daemon's socket.
+		ul.SetUnlinkOnClose(false)
 	}
 	id, err := socketFileIdentity(addr)
 	if err != nil {

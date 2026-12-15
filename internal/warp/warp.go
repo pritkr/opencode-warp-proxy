@@ -227,9 +227,10 @@ func (s *sessionState) unkeyedConnCount() int {
 }
 
 type bindingEntry struct {
-	sess     *sessionState
-	lastSeen time.Time
-	keyed    bool
+	sess        *sessionState
+	lastSeen    time.Time
+	keyed       bool
+	autoRebound bool
 }
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
@@ -247,6 +248,7 @@ type Pool struct {
 	pendingDials     atomic.Int64
 	lastSuccess      atomic.Int64
 	dialTimeouts     atomic.Uint64
+	maintainSkipped  atomic.Bool
 	refreshError     string
 	mu               sync.Mutex
 	createSem        chan struct{}
@@ -263,6 +265,7 @@ type Pool struct {
 	minActive        int
 	maxActive        int
 	standbyTarget    int
+	maintainFails    int
 	bgEnabled        bool
 	stopOnce         sync.Once
 	stopCh           chan struct{}
@@ -638,6 +641,16 @@ func (p *Pool) reCurateOnce() {
 		p.chainedIdx = 0
 		p.clearCooldownPrefixLocked("up:", keep)
 		p.clearCooldownPrefixLocked("dead:", keep)
+		for _, u := range verified {
+			// Freshly verified proxies proved reachable; clear reachability
+			// quarantines (and quarantine-originated up: backoffs) while
+			// preserving genuine 429 up: cooldowns on non-quarantined proxies.
+			if _, wasDead := p.cooldowns["dead:"+u.RawURL]; wasDead {
+				delete(p.cooldowns, "dead:"+u.RawURL)
+				delete(p.cooldowns, "up:"+u.RawURL)
+			}
+			delete(p.upstreamFails, u.RawURL)
+		}
 		for k := range p.upstreamFails {
 			if _, ok := keep[k]; !ok {
 				delete(p.upstreamFails, k)
@@ -728,6 +741,9 @@ func (p *Pool) tryLockCreate() bool {
 
 func (p *Pool) unlockCreate() {
 	<-p.createSem
+	if p.maintainSkipped.Swap(false) {
+		p.triggerWake()
+	}
 }
 
 func (p *Pool) poolCtx() context.Context {
@@ -927,12 +943,7 @@ func (p *Pool) maintainOnce() {
 	}
 	var toCloseStandby []*sessionState
 	if len(p.standby) > 0 {
-		hasUsableChained := false
-		if p.localV6ExhaustedLocked() {
-			savedIdx := p.chainedIdx
-			_, hasUsableChained = p.pickChainedEndpointLocked(now)
-			p.chainedIdx = savedIdx
-		}
+		hasUsableChained := p.localV6ExhaustedLocked() && p.hasUsableChainedLocked(now)
 		keptStandby := p.standby[:0]
 		for _, sb := range p.standby {
 			stale := !sb.info.CreatedAt.IsZero() && now.Sub(sb.info.CreatedAt) > 10*time.Minute
@@ -956,12 +967,12 @@ func (p *Pool) maintainOnce() {
 	if len(p.standby) > 0 {
 		for i, s := range p.active {
 			if s.refs.Load() == 0 && !s.info.CreatedAt.IsZero() && now.Sub(s.info.CreatedAt) > 30*time.Minute && now.Sub(time.Unix(0, s.lastUsed.Load())) > 10*time.Minute {
-				if sb := p.popStandbyLocked(s); sb != nil {
+				if sb := p.popStandbyWithModeLocked(s, false); sb != nil {
 					s.retire()
 					p.active[i] = sb
 					for k, b := range p.bindings {
 						if b.sess == s {
-							p.bindings[k] = bindingEntry{sess: sb, lastSeen: now, keyed: b.keyed}
+							p.bindings[k] = bindingEntry{sess: sb, lastSeen: now, keyed: b.keyed, autoRebound: true}
 						}
 					}
 					p.replacedBy[s.info.ID] = sb
@@ -972,7 +983,29 @@ func (p *Pool) maintainOnce() {
 		}
 	}
 
-	needActive := len(p.active) < p.minActive
+	// Reap retired sessions pinned open indefinitely by idle keep-alive sockets.
+	for _, s := range p.sessions {
+		if !s.draining.Load() || s.done.Load() {
+			continue
+		}
+		since := s.drainingAt.Load()
+		if since == 0 {
+			continue
+		}
+		drainAge := now.Sub(time.Unix(0, since))
+		idleAge := now.Sub(time.Unix(0, s.lastUsed.Load()))
+		if drainAge > 5*time.Minute || (drainAge > 3*time.Minute && idleAge > time.Minute) {
+			toDrain = append(toDrain, s)
+		}
+	}
+
+	usableActive := 0
+	for _, s := range p.active {
+		if usable(s) {
+			usableActive++
+		}
+	}
+	needActive := usableActive < p.minActive
 	needStandby := len(p.standby) < p.standbyTarget && p.maxActive > 1
 	p.mu.Unlock()
 
@@ -990,23 +1023,61 @@ func (p *Pool) maintainOnce() {
 	if !needActive && !needStandby {
 		return
 	}
+	wantChainedStandby := false
+	if !needActive && needStandby && !UpstreamsDisabled() {
+		p.mu.Lock()
+		if len(p.chainedEndpoints) > 0 {
+			hasChainedStandby := false
+			for _, sb := range p.standby {
+				if sb.upstream != "" {
+					hasChainedStandby = true
+					break
+				}
+			}
+			// Pre-warm at least one multi-colo chained standby once at least one
+			// local slot exists so 429 bursts promote a clean non-local colo in <1ms.
+			if !hasChainedStandby && len(p.active) > 0 {
+				wantChainedStandby = true
+			}
+		}
+		p.mu.Unlock()
+	}
 	ctx, cancel := context.WithTimeout(p.poolCtx(), 20*time.Second)
 	defer cancel()
 	if !p.tryLockCreate() {
-		return
+		p.maintainSkipped.Store(true)
+		if !p.tryLockCreate() {
+			return
+		}
+		p.maintainSkipped.Store(false)
 	}
-	sess, err := p.createSessionLocked(ctx)
+	sess, err := p.createSessionWithModeLocked(ctx, wantChainedStandby)
 	p.unlockCreate()
 	if err != nil {
+		if p.bgEnabled && p.poolCtx().Err() == nil {
+			p.mu.Lock()
+			p.maintainFails++
+			fails := p.maintainFails
+			p.mu.Unlock()
+			delay := min(2*time.Second<<min(fails-1, 4), 30*time.Second)
+			time.AfterFunc(delay, p.triggerWake)
+		}
 		return
 	}
 	p.mu.Lock()
+	p.maintainFails = 0
 	if p.closed {
 		p.mu.Unlock()
 		p.closeSession(sess)
 		return
 	}
-	if len(p.active) < p.minActive {
+	usableActiveNow := 0
+	for _, s := range p.active {
+		if usable(s) {
+			usableActiveNow++
+		}
+	}
+	if usableActiveNow < p.minActive && len(p.active) < p.maxActive {
 		p.active = append(p.active, sess)
 		p.mu.Unlock()
 		p.triggerWake()
@@ -1022,6 +1093,86 @@ func (p *Pool) maintainOnce() {
 	p.closeSession(sess)
 }
 
+type dnsCacheEntry struct {
+	ip        net.IP
+	expiresAt time.Time
+}
+
+type dnsFlight struct {
+	done chan struct{}
+	ip   net.IP
+	err  error
+}
+
+type cachedDNSResolver struct {
+	base api.DNSResolver
+	ttl  time.Duration
+
+	mu       sync.Mutex
+	entries  map[string]dnsCacheEntry
+	inflight map[string]*dnsFlight
+}
+
+func newCachedDNSResolver(base api.DNSResolver, ttl time.Duration) *cachedDNSResolver {
+	return &cachedDNSResolver{
+		base:     base,
+		ttl:      ttl,
+		entries:  make(map[string]dnsCacheEntry),
+		inflight: make(map[string]*dnsFlight),
+	}
+}
+
+func (c *cachedDNSResolver) Resolve(ctx context.Context, name string) (net.IP, error) {
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	now := time.Now()
+	c.mu.Lock()
+	if ent, ok := c.entries[key]; ok && now.Before(ent.expiresAt) {
+		c.mu.Unlock()
+		return ent.ip, nil
+	}
+	if f := c.inflight[key]; f != nil {
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.ip, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &dnsFlight{done: make(chan struct{})}
+	c.inflight[key] = f
+	c.mu.Unlock()
+
+	go func() {
+		qctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ip, err := c.base.Resolve(qctx, name)
+		cancel()
+		f.ip, f.err = ip, err
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if err == nil && ip != nil {
+			if len(c.entries) >= 512 {
+				nowDone := time.Now()
+				for k, e := range c.entries {
+					if !nowDone.Before(e.expiresAt) {
+						delete(c.entries, k)
+					}
+				}
+			}
+			c.entries[key] = dnsCacheEntry{ip: ip, expiresAt: time.Now().Add(c.ttl)}
+		}
+		close(f.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-f.done:
+		return f.ip, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func realFactory(tlsCfg *tls.Config, idn *identity) sessionFactory {
 	qcfg := &quic.Config{
 		EnableDatagrams:                false,
@@ -1035,6 +1186,14 @@ func realFactory(tlsCfg *tls.Config, idn *identity) sessionFactory {
 		MaxIncomingStreams:             100,
 		MaxIncomingUniStreams:          100,
 	}
+	dnsResolver := newCachedDNSResolver(&api.TunnelDNSResolver{
+		DNSAddrs: []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("1.0.0.1"),
+		},
+		Timeout:    1500 * time.Millisecond,
+		PreferIPv6: true,
+	}, 45*time.Second)
 	return func(ctx context.Context, ep endpoint) (sessionDialer, error) {
 		if ep.direct {
 			return directDialer{}, nil
@@ -1049,21 +1208,13 @@ func realFactory(tlsCfg *tls.Config, idn *identity) sessionFactory {
 			}
 			return tcpSessionDialer{dialTCP}, nil
 		}
-		// Query public DNS with PreferIPv6 so IPv4-only hosts (e.g. Windows
-		// without a local IPv6 route) still receive AAAA records and route
-		// over each WARP session's unique IPv6 /64 instead of shared IPv4.
+		// Query public DNS with PreferIPv6 (cached with 45s TTL + singleflight)
+		// so IPv4-only hosts get unique IPv6 /64 egresses without per-CONNECT UDP storms.
 		return api.NewL4Proxy(api.L4ProxyConfig{
-			TLSConfig:  tlsCfg,
-			QUICConfig: qcfg,
-			Endpoint:   ep.udp,
-			DNSResolver: &api.TunnelDNSResolver{
-				DNSAddrs: []netip.Addr{
-					netip.MustParseAddr("1.1.1.1"),
-					netip.MustParseAddr("1.0.0.1"),
-				},
-				Timeout:    3 * time.Second,
-				PreferIPv6: true,
-			},
+			TLSConfig:      tlsCfg,
+			QUICConfig:     qcfg,
+			Endpoint:       ep.udp,
+			DNSResolver:    dnsResolver,
 			ResolveLocally: true,
 		})
 	}
@@ -1110,6 +1261,28 @@ func (p *Pool) localV6ExhaustedLocked() bool {
 	return activeLocal >= 4
 }
 
+func (p *Pool) activeV632CooldownsLocked(now time.Time) int {
+	n := 0
+	for k, until := range p.cooldowns {
+		if !strings.HasPrefix(k, "v6_32:") {
+			continue
+		}
+		if now.Before(until) {
+			n++
+		} else {
+			delete(p.cooldowns, k)
+		}
+	}
+	return n
+}
+
+func (p *Pool) hasUsableChainedLocked(now time.Time) bool {
+	savedIdx := p.chainedIdx
+	_, ok := p.pickChainedEndpointLocked(now)
+	p.chainedIdx = savedIdx
+	return ok
+}
+
 func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 	if UpstreamsDisabled() {
 		return endpoint{}, false
@@ -1118,7 +1291,8 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 	if n == 0 {
 		return endpoint{}, false
 	}
-	activeColos := make(map[string]bool, len(p.active)*2)
+	activeColos := make(map[string]bool, (len(p.active)+len(p.standby))*2)
+	activeUpstreams := make(map[string]bool, len(p.active)+len(p.standby))
 	for _, s := range p.active {
 		if s.info.Colo != "" {
 			activeColos[s.info.Colo] = true
@@ -1126,9 +1300,23 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 		if s.epColo != "" {
 			activeColos[s.epColo] = true
 		}
+		if s.upstream != "" {
+			activeUpstreams[s.upstream] = true
+		}
+	}
+	for _, s := range p.standby {
+		if s.info.Colo != "" {
+			activeColos[s.info.Colo] = true
+		}
+		if s.epColo != "" {
+			activeColos[s.epColo] = true
+		}
+		if s.upstream != "" {
+			activeUpstreams[s.upstream] = true
+		}
 	}
 	start := p.chainedIdx
-	// Pass 0: non-dead, non-429-cooled upstream, non-cooled colo, not in p.active.
+	// Pass 0: non-dead, non-429-cooled upstream, non-cooled colo, not already open in active/standby.
 	// Pass 1: non-dead, non-429-cooled upstream, non-cooled colo.
 	// Pass 2: non-dead, non-429-cooled upstream.
 	for pass := range 3 {
@@ -1144,7 +1332,7 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 			if pass < 2 && cand.colo != "" && p.isCooledLocked("colo:"+cand.colo, now) {
 				continue
 			}
-			if pass == 0 && cand.colo != "" && activeColos[cand.colo] {
+			if pass == 0 && (activeUpstreams[cand.upstream] || (cand.colo != "" && activeColos[cand.colo])) {
 				continue
 			}
 			p.chainedIdx = idx + 1
@@ -1178,6 +1366,10 @@ func (p *Pool) pickChainedEndpointLocked(now time.Time) (endpoint, bool) {
 }
 
 func (p *Pool) quarantineUpstream(rawURL string) {
+	p.quarantineUpstreamErr(rawURL, nil)
+}
+
+func (p *Pool) quarantineUpstreamErr(rawURL string, cause error) {
 	if rawURL == "" {
 		return
 	}
@@ -1187,6 +1379,10 @@ func (p *Pool) quarantineUpstream(rawURL string) {
 		p.upstreamFails = make(map[string]int)
 	}
 	fails := p.upstreamFails[rawURL] + 1
+	// MITM / certificate-spoofing proxies (x509) should be quarantined immediately for 30m.
+	if cause != nil && strings.Contains(cause.Error(), "x509:") && fails < 3 {
+		fails = 3
+	}
 	p.upstreamFails[rawURL] = fails
 	backoff := 2 * time.Minute
 	switch {
@@ -1231,10 +1427,14 @@ func (p *Pool) pickLocalEndpointLocked(now time.Time) endpoint {
 // its egress (best effort), and appends it to the pool. Caller holds createMu;
 // the new session is NOT made current here.
 func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
+	return p.createSessionWithModeLocked(ctx, false)
+}
+
+func (p *Pool) createSessionWithModeLocked(ctx context.Context, preferChained bool) (*sessionState, error) {
 	p.mu.Lock()
 	var ep endpoint
 	now := time.Now()
-	useChained := len(p.chainedEndpoints) > 0 && !UpstreamsDisabled() && p.localV6ExhaustedLocked()
+	useChained := len(p.chainedEndpoints) > 0 && !UpstreamsDisabled() && (preferChained || p.localV6ExhaustedLocked())
 	if useChained {
 		if c, ok := p.pickChainedEndpointLocked(now); ok {
 			ep = c
@@ -1249,18 +1449,32 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 
 	dialer, err := p.factory(ctx, ep)
 	if err != nil && useChained {
-		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errClosed) {
-			p.quarantineUpstream(ep.upstream)
+		type failedChained struct {
+			rawURL string
+			cause  error
 		}
+		var failedUpstreams []failedChained
+		recordChainedFail := func(u string, cause error) {
+			if ctx.Err() != nil || errors.Is(cause, context.Canceled) || errors.Is(cause, errClosed) {
+				return
+			}
+			// MITM/x509 errors are proxy-specific even during network blips: quarantine immediately.
+			if cause != nil && strings.Contains(cause.Error(), "x509:") {
+				p.quarantineUpstreamErr(u, cause)
+				return
+			}
+			failedUpstreams = append(failedUpstreams, failedChained{rawURL: u, cause: cause})
+		}
+		recordChainedFail(ep.upstream, err)
 		// Try one more non-quarantined chained upstream before falling back to Tier 0.
 		p.mu.Lock()
 		nextChained, hasNext := p.pickChainedEndpointLocked(time.Now())
 		p.mu.Unlock()
-		if hasNext {
+		if hasNext && nextChained.upstream != ep.upstream {
 			ep = nextChained
 			dialer, err = p.factory(ctx, ep)
-			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errClosed) {
-				p.quarantineUpstream(ep.upstream)
+			if err != nil {
+				recordChainedFail(ep.upstream, err)
 			}
 		}
 		if err != nil {
@@ -1268,6 +1482,12 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 			ep = p.pickLocalEndpointLocked(time.Now())
 			p.mu.Unlock()
 			dialer, err = p.factory(ctx, ep)
+		}
+		// Only quarantine failed upstreams if another route succeeded (i.e. host network is up).
+		if err == nil {
+			for _, f := range failedUpstreams {
+				p.quarantineUpstreamErr(f.rawURL, f.cause)
+			}
 		}
 	}
 	if err != nil {
@@ -1305,8 +1525,8 @@ func (p *Pool) createSessionLocked(ctx context.Context) (*sessionState, error) {
 		}
 		nd, nerr := p.factory(ctx, nextEP)
 		if nerr != nil {
-			if nextEP.upstream != "" && ctx.Err() == nil && !errors.Is(err, errClosed) && !errors.Is(nerr, errClosed) && !errors.Is(nerr, context.Canceled) {
-				p.quarantineUpstream(nextEP.upstream)
+			if nextEP.upstream != "" && ctx.Err() == nil && !errors.Is(nerr, errClosed) && !errors.Is(nerr, context.Canceled) {
+				p.quarantineUpstreamErr(nextEP.upstream, nerr)
 			}
 			return nil, fmt.Errorf("fallback session on %s: %w", nextEP.label, nerr)
 		}
@@ -1427,9 +1647,11 @@ func (p *Pool) pickLeastLoadedLocked() *sessionState {
 	now := time.Now()
 	start := p.rrIdx % n
 	p.rrIdx++
+	unhealthySeen := false
 	for i := range n {
 		s := p.active[(start+i)%n]
 		if !usable(s) {
+			unhealthySeen = true
 			continue
 		}
 		cool := p.isSessionCooledLocked(s, now)
@@ -1439,6 +1661,9 @@ func (p *Pool) pickLeastLoadedLocked() *sessionState {
 			bestRefs = refs
 			bestCool = cool
 		}
+	}
+	if unhealthySeen {
+		p.triggerWake()
 	}
 	return best
 }
@@ -1456,6 +1681,7 @@ func (p *Pool) maybeScaleUpLocked(selected *sessionState) {
 		return
 	}
 	if sb := p.popStandbyLocked(nil); sb != nil {
+		sb.lastUsed.Store(time.Now().UnixNano())
 		p.active = append(p.active, sb)
 	}
 	p.triggerWake()
@@ -1563,7 +1789,7 @@ retry:
 				p.active[evictIdx] = sb
 				for k, b := range p.bindings {
 					if b.sess == evicted {
-						p.bindings[k] = bindingEntry{sess: sb, lastSeen: now, keyed: b.keyed}
+						p.bindings[k] = bindingEntry{sess: sb, lastSeen: now, keyed: b.keyed, autoRebound: k != key}
 					}
 				}
 				p.replacedBy[evicted.info.ID] = sb
@@ -1586,10 +1812,31 @@ retry:
 			}
 			p.standby = append(p.standby, sb)
 		}
-		// Every active route is unavailable. Let maintenance reclaim its capacity.
-		p.mu.Unlock()
+		// No standby ready while all active routes are unavailable (e.g., Reconnecting):
+		// retire the least-referenced unavailable slot so we can cold-dial a healthy
+		// replacement instead of 502-ing for up to 30s.
+		evictIdx := -1
+		bestRefs := int64(1<<62 - 1)
+		for i, s := range p.active {
+			if !usable(s) {
+				if r := s.refs.Load(); r < bestRefs {
+					bestRefs = r
+					evictIdx = i
+				}
+			}
+		}
+		if evictIdx < 0 {
+			p.mu.Unlock()
+			p.triggerWake()
+			return nil, fmt.Errorf("no ready sessions")
+		}
+		evicted := p.active[evictIdx]
+		evicted.retire()
+		p.active = append(p.active[:evictIdx], p.active[evictIdx+1:]...)
+		if evicted.refs.Load() == 0 {
+			go p.closeSession(evicted)
+		}
 		p.triggerWake()
-		return nil, fmt.Errorf("no ready sessions")
 	}
 	if sb := p.popStandbyLocked(nil); sb != nil {
 		p.active = append(p.active, sb)
@@ -1694,9 +1941,6 @@ func isLocalTargetDNSError(err error, target string) bool {
 	if err == nil {
 		return false
 	}
-	if strings.Contains(err.Error(), "DNS resolution failed") {
-		return true
-	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 		host, _, splitErr := net.SplitHostPort(target)
@@ -1795,44 +2039,118 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 		p.mu.Lock()
 		closed := p.closed
 		stillActive := p.isActiveLocked(sess)
-		// Only CONNECT establishment is retried. No application bytes have been sent.
-		var alt *sessionState
-		if !closed {
-			if b, ok := p.bindings[key]; ok && b.sess != sess && p.isActiveLocked(b.sess) {
-				alt = b.sess
-			} else {
-				alt = p.pickLeastBoundActiveLocked(sess, time.Now())
-			}
-			if alt != nil {
-				alt.refs.Add(1)
-				alt.lastUsed.Store(time.Now().UnixNano())
-			}
-		}
 		p.mu.Unlock()
 		if closed {
 			return nil, err
 		}
-		if alt != nil {
-			c, e := alt.dialTrackedForKey(ctx, addr, key)
-			if e != nil {
-				alt.release(p)
-				return nil, e
+		// Only CONNECT establishment is retried. No application bytes have been sent.
+		// Try up to two distinct healthy alternatives so a second hiccuping/draining
+		// slot during a rotation storm does not exhaust the remaining dial budget.
+		tried := []*sessionState{sess}
+		var lastAltErr error
+		for altAttempt := 0; altAttempt < 2; altAttempt++ {
+			if ctx.Err() != nil {
+				break
 			}
 			p.mu.Lock()
-			if b, ok := p.bindings[key]; ok && b.sess == sess && p.isActiveLocked(alt) {
-				p.setKeyedBindingLocked(key, alt, time.Now())
+			if p.closed {
+				p.mu.Unlock()
+				return nil, err
 			}
-			if errors.Is(err, context.DeadlineExceeded) && p.bgEnabled && p.isActiveLocked(sess) && sess.validating.CompareAndSwap(false, true) {
-				sess.refs.Add(1)
-				go p.validateAfterWake(sess)
+			now := time.Now()
+			var alt *sessionState
+			if altAttempt == 0 {
+				if b, ok := p.bindings[key]; ok && b.sess != sess && p.isActiveLocked(b.sess) {
+					alt = b.sess
+				}
+			}
+			if alt == nil {
+				var best *sessionState
+				bestScore := int64(1 << 60)
+				for _, cand := range p.active {
+					if !usable(cand) || p.isSessionCooledLocked(cand, now) {
+						continue
+					}
+					skip := false
+					for _, prev := range tried {
+						if cand == prev {
+							skip = true
+							break
+						}
+					}
+					if skip {
+						continue
+					}
+					score := int64(p.countBindingsLocked(cand))*1000 + cand.refs.Load()
+					if best == nil || score < bestScore {
+						best = cand
+						bestScore = score
+					}
+				}
+				alt = best
+			}
+			moreAlts := false
+			if alt != nil {
+				alt.refs.Add(1)
+				alt.lastUsed.Store(now.UnixNano())
+				if altAttempt == 0 {
+					for _, cand := range p.active {
+						if cand != sess && cand != alt && usable(cand) && !p.isSessionCooledLocked(cand, now) {
+							moreAlts = true
+							break
+						}
+					}
+				}
 			}
 			p.mu.Unlock()
-			recovered = append(recovered, alt)
-			if !sessReleased && alt != sess {
-				sessReleased = true
-				sess.release(p)
+			if alt == nil {
+				break
 			}
-			return c, nil
+			tried = append(tried, alt)
+			altCtx := ctx
+			var altCancel context.CancelFunc
+			if moreAlts {
+				if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 4*time.Second {
+					altCtx, altCancel = context.WithTimeout(ctx, 3*time.Second)
+				}
+			}
+			c, e := alt.dialTrackedForKey(altCtx, addr, key)
+			if altCancel != nil {
+				altCancel()
+			}
+			if e == nil {
+				p.mu.Lock()
+				if b, ok := p.bindings[key]; ok && b.sess == sess && p.isActiveLocked(alt) {
+					p.setKeyedBindingLocked(key, alt, time.Now())
+				}
+				if errors.Is(err, context.DeadlineExceeded) && p.bgEnabled && p.isActiveLocked(sess) && sess.validating.CompareAndSwap(false, true) {
+					sess.refs.Add(1)
+					go p.validateAfterWake(sess)
+				}
+				p.mu.Unlock()
+				recovered = append(recovered, alt)
+				if !sessReleased && alt != sess {
+					sessReleased = true
+					sess.release(p)
+				}
+				return c, nil
+			}
+			lastAltErr = e
+			alt.release(p)
+			if errors.Is(e, context.DeadlineExceeded) && p.bgEnabled {
+				p.mu.Lock()
+				if p.isActiveLocked(alt) && alt.validating.CompareAndSwap(false, true) {
+					alt.refs.Add(1)
+					go p.validateAfterWake(alt)
+				}
+				p.mu.Unlock()
+			}
+			if ctx.Err() != nil || errors.Is(e, context.Canceled) || isLocalTargetDNSError(e, addr) {
+				return nil, e
+			}
+		}
+		if lastAltErr != nil {
+			return nil, lastAltErr
 		}
 		if stillActive {
 			if _, _, rerr := p.rotateSlot(ctx, sess, key, false); rerr != nil {
@@ -1885,9 +2203,6 @@ func (p *Pool) RotateKey(ctx context.Context, key string) (SessionInfo, bool, er
 
 // RecoverTransport handles a broken stream without applying quota cooldowns.
 func (p *Pool) RecoverTransport(ctx context.Context, key string) (SessionInfo, bool, error) {
-	if key == "" {
-		return SessionInfo{}, false, fmt.Errorf("session key required")
-	}
 	return p.rotateKey(ctx, key, false)
 }
 
@@ -1971,6 +2286,9 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 	if key != "" {
 		if b, ok := p.bindings[key]; ok && b.sess != nil {
 			if !p.isActiveLocked(b.sess) {
+				if !usable(b.sess) {
+					p.triggerWake()
+				}
 				repl := p.replacedBy[b.sess.info.ID]
 				for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
 					repl = p.replacedBy[repl.info.ID]
@@ -2002,9 +2320,14 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 					return info, true, nil
 				}
 			} else {
-				// A late notification can refer to a still-open connection on a retired
-				// generation. Never invalidate its healthy replacement when b.sess holds no conns for key.
-				if len(stale) > 0 && !b.sess.hasKey(key) && !p.isSessionCooledLocked(b.sess, now) {
+				// A late sibling notification can arrive after another caller already
+				// rotated its previous slot and auto-rebound this key onto a clean replacement.
+				// Never cool or rotate the untouched replacement slot — but clear autoRebound
+				// once consumed so an immediate subsequent 429 on the replacement rotates it.
+				if (b.autoRebound || len(stale) > 0) && !b.sess.hasKey(key) && !p.isSessionCooledLocked(b.sess, now) {
+					if b.autoRebound {
+						p.setBindingLocked(key, b.sess, now)
+					}
 					info := b.sess.info
 					info.Active = true
 					info.ActiveConns = b.sess.refs.Load()
@@ -2030,6 +2353,17 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 		}
 	}
 	if target == nil && key != "" && !quotaHit {
+		// Unbound key on /failover (e.g. daemon restarted or initial request went unkeyed):
+		// bind it immediately to a healthy least-loaded slot instead of returning HTTP 500.
+		if next := p.pickLeastLoadedLocked(); next != nil {
+			p.setBindingLocked(key, next, now)
+			info := next.info
+			info.Active = true
+			info.ActiveConns = next.refs.Load()
+			p.mu.Unlock()
+			closeStale()
+			return info, false, nil
+		}
 		p.mu.Unlock()
 		closeStale()
 		return SessionInfo{}, false, fmt.Errorf("no active binding for session")
@@ -2063,33 +2397,57 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 }
 
 func (p *Pool) popStandbyLocked(prev *sessionState) *sessionState {
+	return p.popStandbyWithModeLocked(prev, true)
+}
+
+func (p *Pool) popStandbyWithModeLocked(prev *sessionState, quotaHit bool) *sessionState {
 	now := time.Now()
-	kept := p.standby[:0]
-	var chosen *sessionState
-	for _, sb := range p.standby {
-		if !usable(sb) || p.isSessionCooledLocked(sb, now) {
-			kept = append(kept, sb)
-			p.triggerWake()
-			continue
-		}
-		if chosen == nil {
-			ok := true
-			if prev != nil {
-				ok = egressKnown(sb.info) && egressDiffers(prev.info, sb.info) && !p.isV6CooledDownLocked(sb.info.EgressV6)
-				if ok && sb.upstream == "" && p.localV6ExhaustedLocked() {
-					ok = false
-				}
-			}
-			if ok {
-				chosen = sb
+	prevV632 := ""
+	if prev != nil && prev.info.EgressV6 != "" {
+		prevV632 = v6Prefix32(prev.info.EgressV6)
+	}
+	skipLocal := p.localV6ExhaustedLocked() && p.hasUsableChainedLocked(now)
+	bothV632Cooled := p.activeV632CooldownsLocked(now) >= 2
+	// Pass 0 prefers a standby whose /32 prefix is neither cooled nor equal to prev's /32
+	// (or exits via a different colo/upstream). Pass 1 falls back to any usable non-/64-cooled
+	// standby only on non-quota rotations or once both local /32 prefixes are already cooled.
+	for pass := range 2 {
+		kept := p.standby[:0]
+		var chosen *sessionState
+		for _, sb := range p.standby {
+			if !usable(sb) || p.isSessionCooledLocked(sb, now) {
+				kept = append(kept, sb)
+				p.triggerWake()
 				continue
 			}
+			if chosen == nil {
+				ok := true
+				if prev != nil {
+					ok = egressKnown(sb.info) && egressDiffers(prev.info, sb.info) && !p.isV6CooledDownLocked(sb.info.EgressV6)
+					if ok && sb.upstream == "" && skipLocal {
+						ok = false
+					}
+					if ok && pass == 0 && quotaHit && sb.info.EgressV6 != "" && sb.upstream == "" && !bothV632Cooled {
+						sb32 := v6Prefix32(sb.info.EgressV6)
+						if (prevV632 != "" && sb32 == prevV632) || p.isCooledLocked("v6_32:"+sb32, now) {
+							ok = false
+						}
+					}
+				}
+				if ok {
+					chosen = sb
+					continue
+				}
+			}
+			kept = append(kept, sb)
 		}
-		kept = append(kept, sb)
+		clear(p.standby[len(kept):])
+		p.standby = kept
+		if chosen != nil {
+			return chosen
+		}
 	}
-	clear(p.standby[len(kept):])
-	p.standby = kept
-	return chosen
+	return nil
 }
 
 func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool) (retInfo SessionInfo, retDebounced bool, retErr error) {
@@ -2207,15 +2565,22 @@ func (p *Pool) recordQuotaCooldownsLocked(prev *sessionState, now time.Time) {
 		p.coolLocked("v6:"+v6Prefix64(prev.info.EgressV6), 30*time.Minute, now)
 		if prev.upstream == "" {
 			p.coolLocked("localv6:"+v6Prefix64(prev.info.EgressV6), 30*time.Minute, now)
+			p.coolLocked("v6_32:"+v6Prefix32(prev.info.EgressV6), 90*time.Second, now)
 		}
 	}
 }
 
 func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool, flight *rotateFlight) (SessionInfo, bool, error) {
-	if err := p.lockCreate(ctx); err != nil {
-		return SessionInfo{}, false, err
+	closePrevForKey := func() {
+		if prev == nil {
+			return
+		}
+		if quotaHit || key != "" {
+			if prev.closeConnsForKey(key) == 0 && quotaHit && key != "" {
+				prev.closeOnlyUnkeyedConns()
+			}
+		}
 	}
-	defer p.unlockCreate()
 
 	p.mu.Lock()
 	if p.closed {
@@ -2225,7 +2590,6 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 	// A concurrent replacement or maintenance pass can retire this
 	// generation while we wait. Never chase a stale error onto a new slot.
 	if prev != nil && !p.isActiveLocked(prev) {
-		defer p.mu.Unlock()
 		if quotaHit && (flight == nil || !flight.quotaRecorded) {
 			if flight != nil {
 				flight.quotaRecorded = true
@@ -2243,6 +2607,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 			repl = p.pickLeastLoadedLocked()
 		}
 		if !p.isActiveLocked(repl) {
+			p.mu.Unlock()
 			return SessionInfo{}, false, fmt.Errorf("no ready sessions")
 		}
 		if key != "" {
@@ -2252,6 +2617,8 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 		info := repl.info
 		info.Active = true
 		info.ActiveConns = repl.refs.Load()
+		p.mu.Unlock()
+		closePrevForKey()
 		return info, true, nil
 	}
 	now := time.Now()
@@ -2263,9 +2630,13 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 	} else if prev != nil && prev.upstream != "" {
 		p.coolLocked("up:"+prev.upstream, 10*time.Second, now)
 	}
-	cand := p.popStandbyLocked(prev)
+	cand := p.popStandbyWithModeLocked(prev, quotaHit)
+	prevV632 := ""
+	if prev != nil && prev.info.EgressV6 != "" {
+		prevV632 = v6Prefix32(prev.info.EgressV6)
+	}
 	attempts := 2 * len(p.endpoints)
-	if (p.localV6ExhaustedLocked() && len(p.chainedEndpoints) > 0 && !UpstreamsDisabled()) || ((len(p.chainedEndpoints) == 0 || UpstreamsDisabled()) && p.activeV6CooldownsLocked(now) >= 16) {
+	if (p.localV6ExhaustedLocked() && p.hasUsableChainedLocked(now)) || ((len(p.chainedEndpoints) == 0 || UpstreamsDisabled()) && p.activeV6CooldownsLocked(now) >= 16) {
 		attempts = 2
 	}
 	if attempts < 2 {
@@ -2277,14 +2648,21 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 	p.mu.Unlock()
 
 	if cand == nil {
+		// Only acquire a creation permit on the cold-dial path so warm standby
+		// promotions complete in microseconds without blocking behind slow dials.
+		if err := p.lockCreate(ctx); err != nil {
+			return SessionInfo{}, false, err
+		}
 		var lastErr error
 		for i := range attempts {
 			if err := ctx.Err(); err != nil {
+				p.unlockCreate()
 				return SessionInfo{}, false, err
 			}
 			c, err := p.createSessionLocked(ctx)
 			if err != nil {
 				if errors.Is(err, errClosed) {
+					p.unlockCreate()
 					return SessionInfo{}, false, err
 				}
 				lastErr = err
@@ -2303,7 +2681,16 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 				continue
 			}
 			if egressDiffers(prev.info, c.info) {
-				if i == attempts-1 || !p.isV6CooledDown(c.info.EgressV6) {
+				p.mu.Lock()
+				nowTry := time.Now()
+				v6Cooled := p.isV6CooledDownLocked(c.info.EgressV6)
+				sameOrCooled32 := false
+				if quotaHit && c.upstream == "" && c.info.EgressV6 != "" && p.activeV632CooldownsLocked(nowTry) < 2 {
+					c32 := v6Prefix32(c.info.EgressV6)
+					sameOrCooled32 = (prevV632 != "" && c32 == prevV632) || p.isCooledLocked("v6_32:"+c32, nowTry)
+				}
+				p.mu.Unlock()
+				if i == attempts-1 || (!v6Cooled && !sameOrCooled32) {
 					break
 				}
 			}
@@ -2313,6 +2700,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 			p.closeSession(c)
 			cand = nil
 		}
+		p.unlockCreate()
 		if cand == nil {
 			if lastErr == nil {
 				lastErr = fmt.Errorf("no usable session created")
@@ -2348,6 +2736,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 			info.Active = true
 			info.ActiveConns = cand.refs.Load()
 			p.mu.Unlock()
+			closePrevForKey()
 			return info, true, nil
 		}
 		repl := p.replacedBy[prev.info.ID]
@@ -2367,6 +2756,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 			info.ActiveConns = repl.refs.Load()
 			p.mu.Unlock()
 			p.closeSession(cand)
+			closePrevForKey()
 			return info, true, nil
 		}
 		p.mu.Unlock()
@@ -2395,19 +2785,41 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 		}
 	}
 	nowAfter := time.Now()
+	cand.lastUsed.Store(nowAfter.UnixNano())
 	if key != "" {
 		p.setBindingLocked(key, cand, nowAfter)
 	}
 	if prev != nil {
+		// Precompute binding counts in O(B) so rebinding stays O(B·M) under p.mu.
+		counts := make(map[*sessionState]int, len(p.active))
+		for _, b := range p.bindings {
+			if b.sess != nil {
+				counts[b.sess]++
+			}
+		}
 		for k, b := range p.bindings {
 			if b.sess == prev {
 				dest := cand
-				if len(p.active) > 1 && p.countBindingsLocked(cand) >= 2 {
-					if alt := p.pickLeastBoundActiveLocked(prev, nowAfter); alt != nil {
-						dest = alt
+				if len(p.active) > 1 && counts[cand] >= 2 {
+					var best *sessionState
+					bestScore := int64(1 << 60)
+					for _, s := range p.active {
+						if s == prev || !usable(s) || p.isSessionCooledLocked(s, nowAfter) {
+							continue
+						}
+						score := int64(counts[s])*1000 + s.refs.Load()
+						if best == nil || score < bestScore {
+							best = s
+							bestScore = score
+						}
+					}
+					if best != nil {
+						dest = best
 					}
 				}
-				p.bindings[k] = bindingEntry{sess: dest, lastSeen: nowAfter, keyed: b.keyed}
+				counts[prev]--
+				counts[dest]++
+				p.bindings[k] = bindingEntry{sess: dest, lastSeen: nowAfter, keyed: b.keyed, autoRebound: k != key}
 			}
 		}
 		if len(p.replacedBy) > 256 {
@@ -2427,7 +2839,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 		if s != nil && s != cand {
 			for k, b := range p.bindings {
 				if b.sess == s {
-					p.bindings[k] = bindingEntry{sess: cand, lastSeen: nowAfter, keyed: b.keyed}
+					p.bindings[k] = bindingEntry{sess: cand, lastSeen: nowAfter, keyed: b.keyed, autoRebound: k != key}
 				}
 			}
 			p.replacedBy[s.info.ID] = cand
@@ -2441,6 +2853,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 	// Elastic scale-up on rate-limit rotation if below maxActive.
 	if p.bgEnabled && len(p.active) < p.maxActive {
 		if sb := p.popStandbyLocked(nil); sb != nil {
+			sb.lastUsed.Store(nowAfter.UnixNano())
 			p.active = append(p.active, sb)
 		}
 		p.triggerWake()
@@ -2461,11 +2874,11 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 			s.closeConnsForKey(key)
 		}
 		if s.refs.Load() == 0 {
-			p.closeSession(s)
+			p.closeSessionAsync(s)
 		}
 	}
 	if closeOld {
-		p.closeSession(prev)
+		p.closeSessionAsync(prev)
 	}
 
 	info := cand.info
@@ -2577,6 +2990,44 @@ func (p *Pool) dialerClose(s *sessionState) error {
 	return s.dialer.Close()
 }
 
+func (p *Pool) closeSessionAsync(s *sessionState) {
+	if s == nil {
+		return
+	}
+	shouldClose := s.done.CompareAndSwap(false, true)
+	p.mu.Lock()
+	for i, x := range p.sessions {
+		if x == s {
+			p.sessions = append(p.sessions[:i], p.sessions[i+1:]...)
+			break
+		}
+	}
+	for i, x := range p.active {
+		if x == s {
+			p.active = append(p.active[:i], p.active[i+1:]...)
+			break
+		}
+	}
+	for i, x := range p.standby {
+		if x == s {
+			p.standby = append(p.standby[:i], p.standby[i+1:]...)
+			break
+		}
+	}
+	for id, target := range p.replacedBy {
+		if target == s {
+			delete(p.replacedBy, id)
+		}
+	}
+	p.mu.Unlock()
+	if shouldClose {
+		go func() {
+			s.closeConns()
+			_ = s.dialer.Close()
+		}()
+	}
+}
+
 func (p *Pool) closeSession(s *sessionState) {
 	done := make(chan struct{})
 	go func() {
@@ -2679,6 +3130,18 @@ func v6Prefix64(s string) string {
 	return hex.EncodeToString(b[:8])
 }
 
+func v6Prefix32(s string) string {
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return s
+	}
+	b := ip.To16()
+	if len(b) < 4 {
+		return s
+	}
+	return hex.EncodeToString(b[:4])
+}
+
 // probeEgress fetches /cdn-cgi/trace through the session dialer (plain HTTP
 // to www.cloudflare.com:80 is served by Cloudflare and avoids inner TLS).
 // Failures return empty fields — egress is best-effort verified.
@@ -2762,7 +3225,7 @@ func newHTTPUpstreamDialer(rawURL string) (*httpUpstreamDialer, error) {
 		scheme = strings.ToLower(u.Scheme)
 	}
 	if err != nil || (scheme != "http" && scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid http upstream %q", rawURL)
+		return nil, fmt.Errorf("invalid http upstream %q", redactProxyLabel(rawURL))
 	}
 	addr := u.Host
 	if _, _, err := net.SplitHostPort(addr); err != nil {
@@ -2877,8 +3340,19 @@ func (*httpUpstreamDialer) Close() error { return nil }
 
 func redactProxyLabel(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return "upstream"
+	if err == nil && u.Host != "" {
+		return u.Scheme + "://" + u.Host
 	}
-	return u.Scheme + "://" + u.Host
+	// Strip userinfo even when url.Parse fails (e.g. unescaped characters in password).
+	if i := strings.Index(raw, "://"); i >= 0 {
+		scheme := raw[:i]
+		rest := raw[i+3:]
+		if at := strings.LastIndex(rest, "@"); at >= 0 {
+			rest = rest[at+1:]
+		}
+		if rest != "" {
+			return scheme + "://" + rest
+		}
+	}
+	return "upstream"
 }

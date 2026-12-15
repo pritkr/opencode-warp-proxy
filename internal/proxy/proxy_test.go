@@ -422,3 +422,52 @@ func TestDialTargetForReturnsPromptlyOnHungDialer(t *testing.T) {
 		t.Fatalf("dialTargetFor blocked %v on hung dialer", elapsed)
 	}
 }
+
+func TestShouldWarpTargetWithAllowlist(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_HOSTS", " .opencode.ai, *.anthropic.com , , api.openai.com. ")
+	srv := New(&fakePool{}, "127.0.0.1:0")
+
+	cases := []struct {
+		target string
+		want   bool
+	}{
+		{"opencode.ai:443", true},
+		{"zen.opencode.ai:443", true},
+		{"evilopencode.ai:443", false},
+		{"api.anthropic.com:443", true},
+		{"anthropic.com:443", true},
+		{"api.openai.com.:443", true},
+		{"example.com:443", false},
+		{"127.0.0.1:443", false},
+	}
+	for _, tc := range cases {
+		if got := srv.shouldWarpTarget(tc.target); got != tc.want {
+			t.Fatalf("shouldWarpTarget(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+
+	t.Setenv("OPENCODE_WARP_HOSTS", "")
+	srvAll := New(&fakePool{}, "127.0.0.1:0")
+	if !srvAll.shouldWarpTarget("example.com:443") {
+		t.Fatal("empty OPENCODE_WARP_HOSTS should warp all non-bypass targets")
+	}
+
+	t.Setenv("OPENCODE_WARP_HOSTS", "*")
+	srvStar := New(&fakePool{}, "127.0.0.1:0")
+	if !srvStar.shouldWarpTarget("api.anthropic.com:443") {
+		t.Fatal("OPENCODE_WARP_HOSTS=* should warp all non-bypass targets")
+	}
+}
+
+func TestDialTargetForEnforcesWarpHostsOnKeyedRequest(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_HOSTS", "opencode.ai")
+	fp := &fakePool{dialAddr: "127.0.0.1:1"}
+	srv := New(fp, "127.0.0.1:0")
+	srv.dialTimeout = 200 * time.Millisecond
+
+	// Non-allowlisted host with a session key must NOT invoke the WARP pool.
+	_, _, _ = srv.dialTargetFor(context.Background(), "not-allowed.invalid:443", "ses_keyed")
+	if got := fp.callCount(); got != 0 {
+		t.Fatalf("pool called %d times for non-allowlisted keyed host, want 0", got)
+	}
+}

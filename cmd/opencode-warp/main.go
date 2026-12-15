@@ -148,7 +148,7 @@ func cmdStart(args []string) int {
 	}
 	defer func() { _ = pool.Close() }()
 
-	listenAddr := ln.Addr().String()
+	listenAddr := normalizeProbeAddr(ln.Addr().String())
 
 	px := proxy.New(poolAdapter{pool}, listenAddr)
 	serveErr := make(chan error, 1)
@@ -179,6 +179,9 @@ func cmdStart(args []string) int {
 			_ = px.Shutdown(ctx)
 			return 0
 		}
+		if _, err := installTriggerPlugin(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: install trigger plugin: %v\n", err)
+		}
 		restore, err := config.InstallServiceProxy(sp, listenAddr)
 		if err != nil {
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -186,9 +189,6 @@ func cmdStart(args []string) int {
 			_ = px.Shutdown(shutCtx)
 			fmt.Fprintf(os.Stderr, "set service.json: %v\n", err)
 			return 1
-		}
-		if _, err := installTriggerPlugin(); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: install trigger plugin: %v\n", err)
 		}
 		var restoreOnce sync.Once
 		restoreService = func() {
@@ -400,7 +400,7 @@ func cmdRun(args []string) int {
 	}
 	defer func() { _ = pool.Close() }()
 
-	listenAddr := ln.Addr().String()
+	listenAddr := normalizeProbeAddr(ln.Addr().String())
 
 	px := proxy.New(poolAdapter{pool}, listenAddr)
 	serveErr := make(chan error, 1)
@@ -422,7 +422,11 @@ func cmdRun(args []string) int {
 	if runtime.GOOS == "windows" {
 		ctrlExt = ".json"
 	}
-	if runDir, derr := os.MkdirTemp("", "ocw-*"); derr != nil {
+	runTmpBase := ""
+	if runtime.GOOS != "windows" {
+		runTmpBase = "/tmp"
+	}
+	if runDir, derr := os.MkdirTemp(runTmpBase, "ocw-*"); derr != nil {
 		fmt.Fprintf(os.Stderr, "opencode-warp: temp control dir: %v\n", derr)
 		extraEnv = append(extraEnv, "OPENCODE_WARP_CONTROL="+filepath.Join(os.TempDir(), fmt.Sprintf("ocw-disabled-%d%s", os.Getpid(), ctrlExt)))
 	} else {
@@ -437,6 +441,9 @@ func cmdRun(args []string) int {
 		}
 	}
 
+	if _, perr := installTriggerPlugin(); perr != nil {
+		fmt.Fprintf(os.Stderr, "warning: install trigger plugin: %v (LLM traffic may not route through WARP)\n", perr)
+	}
 	code, err := runner.RunOpenCodeWithEnv(ctx, listenAddr, extraEnv, childArgs)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "run opencode: %v\n", err)
@@ -518,14 +525,14 @@ func cmdService(args []string) int {
 		if _, err := control.GetStatus(config.ControlAddr()); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: opencode-warp daemon not reachable (%v); service env will point at a dead proxy until the daemon starts\n", err)
 		}
-		if err := config.SetServiceProxy(sp, *addr); err != nil {
-			fmt.Fprintf(os.Stderr, "set service.json: %v\n", err)
-			return 1
-		}
 		if p, err := installTriggerPlugin(); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: install trigger plugin: %v\n", err)
 		} else {
 			fmt.Printf("installed plugin -> %s\n", p)
+		}
+		if err := config.SetServiceProxy(sp, *addr); err != nil {
+			fmt.Fprintf(os.Stderr, "set service.json: %v\n", err)
+			return 1
 		}
 		fmt.Printf("updated %s -> http://%s\n", sp, *addr)
 		return 0
@@ -582,6 +589,9 @@ func installTriggerPlugin() (string, error) {
 	p, err := triggerPluginPath()
 	if err != nil {
 		return "", err
+	}
+	if existing, err := os.ReadFile(p); err == nil && bytes.Equal(existing, plugin.TriggerJS) {
+		return p, nil
 	}
 	if err := atomicfile.WriteFile(p, plugin.TriggerJS, 0o644); err != nil {
 		return "", err
@@ -687,6 +697,25 @@ func cmdDoctor(args []string) int {
 		})
 	} else {
 		hasProxy := serviceHasProxy(env)
+		expectedURL := "http://" + st.ProxyAddr
+		effectiveKey := "OPENCODE_WARP_PROXY"
+		effectiveVal := env["OPENCODE_WARP_PROXY"]
+		mismatch := daemonUp && hasProxy && st.ProxyAddr != "" && effectiveVal != expectedURL
+		if !mismatch && daemonUp && hasProxy && st.ProxyAddr != "" && config.GlobalProxyEnabled() && env["HTTPS_PROXY"] != expectedURL {
+			effectiveKey = "HTTPS_PROXY"
+			effectiveVal = env["HTTPS_PROXY"]
+			mismatch = true
+		}
+		if !mismatch && daemonUp && !config.GlobalProxyEnabled() {
+			for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+				if v := env[k]; v != "" && runner.IsLoopbackProxyValue(v) {
+					effectiveKey = k
+					effectiveVal = v
+					mismatch = true
+					break
+				}
+			}
+		}
 		switch {
 		case !daemonUp && hasProxy:
 			c := doctorCheck{
@@ -704,11 +733,11 @@ func cmdDoctor(args []string) int {
 				}
 			}
 			checks = append(checks, c)
-		case daemonUp && hasProxy && st.ProxyAddr != "" && env["HTTPS_PROXY"] != "http://"+st.ProxyAddr:
+		case mismatch:
 			c := doctorCheck{
 				Name:   "service.json",
 				Status: "warn",
-				Detail: fmt.Sprintf("HTTPS_PROXY=%q mismatches daemon %s", env["HTTPS_PROXY"], st.ProxyAddr),
+				Detail: fmt.Sprintf("%s=%q mismatches daemon %s", effectiveKey, effectiveVal, st.ProxyAddr),
 			}
 			if *fix {
 				if serr := config.SetServiceProxy(sp, st.ProxyAddr); serr != nil {
@@ -979,9 +1008,7 @@ func checkStrandedServiceEnv() bool {
 }
 
 func serviceHasProxy(env map[string]string) bool {
-	return env["HTTP_PROXY"] != "" || env["HTTPS_PROXY"] != "" ||
-		env["http_proxy"] != "" || env["https_proxy"] != "" ||
-		env["ALL_PROXY"] != "" || env["all_proxy"] != ""
+	return config.HasWarpProxy(env)
 }
 
 func watchStatus() int {

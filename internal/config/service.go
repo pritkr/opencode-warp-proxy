@@ -19,6 +19,7 @@ var (
 	serviceMu sync.RWMutex
 
 	proxyEnvKeys = []string{
+		"OPENCODE_WARP_PROXY",
 		"HTTP_PROXY",
 		"HTTPS_PROXY",
 		"ALL_PROXY",
@@ -29,6 +30,26 @@ var (
 		"no_proxy",
 	}
 )
+
+// GlobalProxyEnabled reports whether legacy global HTTP_PROXY/HTTPS_PROXY
+// injection is explicitly opted in via OPENCODE_WARP_GLOBAL_PROXY=1.
+func GlobalProxyEnabled() bool {
+	return strings.TrimSpace(os.Getenv("OPENCODE_WARP_GLOBAL_PROXY")) == "1"
+}
+
+// HasWarpProxy reports whether env contains OPENCODE_WARP_PROXY or any
+// loopback HTTP(S)_PROXY/ALL_PROXY entry managed by opencode-warp.
+func HasWarpProxy(env map[string]string) bool {
+	if strings.TrimSpace(env["OPENCODE_WARP_PROXY"]) != "" {
+		return true
+	}
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if runner.IsLoopbackProxyValue(env[k]) {
+			return true
+		}
+	}
+	return false
+}
 
 // SetServiceProxy atomically updates path (OpenCode's service.json) so its env
 // object configures HTTP_PROXY, HTTPS_PROXY, and NO_PROXY while deleting
@@ -66,48 +87,79 @@ func InstallServiceProxy(path, proxyAddr string) (func() error, error) {
 		return nil, err
 	}
 
+	global := GlobalProxyEnabled()
 	rawURL, err := marshalJSONRaw(proxyURL)
 	if err != nil {
 		return nil, err
 	}
 	previous := make(map[string]json.RawMessage)
 	for _, key := range proxyEnvKeys {
-		raw, exists := env[key]
-		// A stale entry from this listener would strand clients after stop.
-		if exists && !bytes.Equal(raw, rawURL) {
-			previous[key] = raw
+		if key == "OPENCODE_WARP_PROXY" {
+			continue
 		}
-	}
-	var existingNoProxy []string
-	for _, k := range []string{"NO_PROXY", "no_proxy"} {
-		if raw, ok := env[k]; ok {
+		raw, exists := env[key]
+		if !exists || bytes.Equal(raw, rawURL) {
+			continue
+		}
+		if key != "NO_PROXY" && key != "no_proxy" {
 			var s string
-			if json.Unmarshal(raw, &s) == nil && s != "" {
-				existingNoProxy = append(existingNoProxy, s)
+			if json.Unmarshal(raw, &s) == nil && runner.IsLoopbackProxyValue(s) {
+				// Never resurrect stale loopback proxy env vars on restore.
+				continue
 			}
 		}
-	}
-	rawNoProxy, err := marshalJSONRaw(runner.MergeNoProxy(defaultNoProxy, existingNoProxy...))
-	if err != nil {
-		return nil, err
+		previous[key] = raw
 	}
 
-	env["HTTP_PROXY"] = rawURL
-	env["HTTPS_PROXY"] = rawURL
-	env["NO_PROXY"] = rawNoProxy
-	env["http_proxy"] = rawURL
-	env["https_proxy"] = rawURL
-	env["no_proxy"] = rawNoProxy
+	env["OPENCODE_WARP_PROXY"] = rawURL
 	// Bun silently leaks socks5/ALL_PROXY directly; never leave it set.
 	delete(env, "ALL_PROXY")
 	delete(env, "all_proxy")
+
+	if global {
+		var existingNoProxy []string
+		for _, k := range []string{"NO_PROXY", "no_proxy"} {
+			if raw, ok := env[k]; ok {
+				var s string
+				if json.Unmarshal(raw, &s) == nil && s != "" {
+					existingNoProxy = append(existingNoProxy, s)
+				}
+			}
+		}
+		rawNoProxy, err := marshalJSONRaw(runner.MergeNoProxy(defaultNoProxy, existingNoProxy...))
+		if err != nil {
+			return nil, err
+		}
+		env["HTTP_PROXY"] = rawURL
+		env["HTTPS_PROXY"] = rawURL
+		env["NO_PROXY"] = rawNoProxy
+		env["http_proxy"] = rawURL
+		env["https_proxy"] = rawURL
+		env["no_proxy"] = rawNoProxy
+	} else {
+		// Migrate off legacy global HTTP(S)_PROXY without disturbing non-loopback corporate proxies.
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			if raw, ok := env[k]; ok {
+				var s string
+				if json.Unmarshal(raw, &s) == nil && runner.IsLoopbackProxyValue(s) {
+					delete(env, k)
+				}
+			}
+		}
+	}
 
 	if err := writeServiceEnv(path, root, env, mode); err != nil {
 		return nil, err
 	}
 	installed := make(map[string]json.RawMessage)
-	for _, key := range proxyEnvKeys {
-		installed[key] = env[key]
+	ownedKeys := []string{"OPENCODE_WARP_PROXY"}
+	if global {
+		ownedKeys = append(ownedKeys, "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
+	}
+	for _, key := range ownedKeys {
+		if val, ok := env[key]; ok {
+			installed[key] = val
+		}
 	}
 	var restored bool
 	return func() error {
@@ -128,17 +180,27 @@ func InstallServiceProxy(path, proxyAddr string) (func() error, error) {
 		if err != nil {
 			return err
 		}
-		// Another proxy instance may have replaced HTTP(S) while keeping the
-		// same NO_PROXY and absent ALL_PROXY. Leave its entire setup intact.
-		owned := false
-		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-			if bytes.Equal(current[key], rawURL) {
-				owned = true
-				break
+		owned := bytes.Equal(current["OPENCODE_WARP_PROXY"], rawURL)
+		if !owned && global {
+			for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+				if bytes.Equal(current[key], rawURL) {
+					owned = true
+					break
+				}
 			}
 		}
 		if owned {
 			for _, key := range proxyEnvKeys {
+				if _, ok := installed[key]; !ok {
+					if key == "ALL_PROXY" || key == "all_proxy" {
+						if old, hasOld := previous[key]; hasOld {
+							if _, stillSet := current[key]; !stillSet {
+								current[key] = old
+							}
+						}
+					}
+					continue
+				}
 				if !bytes.Equal(current[key], installed[key]) {
 					continue
 				}
@@ -179,8 +241,17 @@ func ClearServiceProxy(path string) error {
 	}
 
 	changed := false
-	for _, key := range proxyEnvKeys {
-		if _, ok := env[key]; ok {
+	if _, ok := env["OPENCODE_WARP_PROXY"]; ok {
+		delete(env, "OPENCODE_WARP_PROXY")
+		changed = true
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		raw, ok := env[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil && runner.IsLoopbackProxyValue(s) {
 			delete(env, key)
 			changed = true
 		}

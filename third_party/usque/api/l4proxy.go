@@ -51,9 +51,10 @@ type L4Proxy struct {
 	connectTimeout    time.Duration
 	connectRetryCount int
 	connMu            sync.Mutex
-	dialMu            sync.Mutex
 	client            *l4HTTP3Client
+	dialCh            chan struct{}
 	dialFn            func(context.Context, string) (*l4TCPConn, error)
+	everConnected     atomic.Bool
 	closed            atomic.Bool
 }
 
@@ -96,6 +97,25 @@ func NewL4Proxy(cfg L4ProxyConfig) (*L4Proxy, error) {
 	}
 	proxy.dialFn = proxy.dial
 	return proxy, nil
+}
+
+// Healthy reports whether the L4Proxy is usable for new dials. Before its
+// first connection it is healthy until closed; once established, a dropped or
+// expired QUIC connection marks it unhealthy so pool maintenance can sweep it.
+func (p *L4Proxy) Healthy() bool {
+	if p == nil || p.closed.Load() {
+		return false
+	}
+	if !p.everConnected.Load() {
+		return true
+	}
+	p.connMu.Lock()
+	c := p.client
+	p.connMu.Unlock()
+	if c == nil || c.quicConn == nil {
+		return false
+	}
+	return c.quicConn.Context().Err() == nil
 }
 
 // Close terminates the QUIC/HTTP3 client connection and rejects future dials. Idempotent.
@@ -273,67 +293,111 @@ func shouldReconnectOnOpenStreamError(ctx context.Context, err error) bool {
 }
 
 func (p *L4Proxy) getOrCreateClientConn(ctx context.Context) (*l4HTTP3Client, error) {
-	p.dialMu.Lock()
-	defer p.dialMu.Unlock()
-	if p.closed.Load() {
-		return nil, fmt.Errorf("l4 proxy closed")
-	}
-	p.connMu.Lock()
-	if p.closed.Load() {
-		p.connMu.Unlock()
-		return nil, fmt.Errorf("l4 proxy closed")
-	}
-	if p.client != nil {
-		client := p.client
-		if client.quicConn != nil && client.quicConn.Context().Err() != nil {
-			p.client = nil
-			p.connMu.Unlock()
-			closeL4HTTP3(client)
-		} else {
-			p.connMu.Unlock()
-			return client, nil
+	for {
+		if p.closed.Load() {
+			return nil, fmt.Errorf("l4 proxy closed")
 		}
-	} else {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		p.connMu.Lock()
+		if p.closed.Load() {
+			p.connMu.Unlock()
+			return nil, fmt.Errorf("l4 proxy closed")
+		}
+		var stale *l4HTTP3Client
+		if p.client != nil {
+			client := p.client
+			if client.quicConn != nil && client.quicConn.Context().Err() != nil {
+				p.client = nil
+				stale = client
+			} else {
+				p.connMu.Unlock()
+				return client, nil
+			}
+		}
+		if wait := p.dialCh; wait != nil {
+			p.connMu.Unlock()
+			if stale != nil {
+				closeL4HTTP3(stale)
+			}
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		ch := make(chan struct{})
+		p.dialCh = ch
 		p.connMu.Unlock()
-	}
+		if stale != nil {
+			closeL4HTTP3(stale)
+		}
 
-	udpConn, err := listenUDPForEndpoint(p.endpoint)
-	if err != nil {
-		return nil, err
-	}
-	// without ConnectionIDLength set, backend occasionally throws PROTOCOL_VIOLATION
-	// and that closes our connection
-	qtr := &quic.Transport{Conn: udpConn, ConnectionIDLength: 20}
-	quicConn, err := qtr.Dial(ctx, p.endpoint, p.tlsConfig, p.quicConfig)
-	if err != nil {
-		_ = qtr.Close()
-		_ = udpConn.Close()
-		return nil, err
-	}
+		releaseDial := func() {
+			p.connMu.Lock()
+			if p.dialCh == ch {
+				p.dialCh = nil
+			}
+			close(ch)
+			p.connMu.Unlock()
+		}
 
-	newClient := &l4HTTP3Client{
-		udpConn:    udpConn,
-		qtr:        qtr,
-		quicConn:   quicConn,
-		clientConn: (&http3.Transport{}).NewClientConn(quicConn),
-	}
+		udpConn, err := listenUDPForEndpoint(p.endpoint)
+		if err != nil {
+			releaseDial()
+			return nil, err
+		}
+		// without ConnectionIDLength set, backend occasionally throws PROTOCOL_VIOLATION
+		// and that closes our connection
+		qtr := &quic.Transport{Conn: udpConn, ConnectionIDLength: 20}
+		quicConn, err := qtr.Dial(ctx, p.endpoint, p.tlsConfig, p.quicConfig)
+		if err != nil {
+			_ = qtr.Close()
+			_ = udpConn.Close()
+			releaseDial()
+			return nil, err
+		}
 
-	p.connMu.Lock()
-	if p.closed.Load() {
+		newClient := &l4HTTP3Client{
+			udpConn:    udpConn,
+			qtr:        qtr,
+			quicConn:   quicConn,
+			clientConn: (&http3.Transport{}).NewClientConn(quicConn),
+		}
+
+		p.connMu.Lock()
+		if p.closed.Load() {
+			if p.dialCh == ch {
+				p.dialCh = nil
+			}
+			close(ch)
+			p.connMu.Unlock()
+			closeL4HTTP3(newClient)
+			return nil, fmt.Errorf("l4 proxy closed")
+		}
+		if p.client != nil {
+			current := p.client
+			if p.dialCh == ch {
+				p.dialCh = nil
+			}
+			close(ch)
+			p.connMu.Unlock()
+			closeL4HTTP3(newClient)
+			return current, nil
+		}
+		p.client = newClient
+		p.everConnected.Store(true)
+		if p.dialCh == ch {
+			p.dialCh = nil
+		}
+		close(ch)
 		p.connMu.Unlock()
-		closeL4HTTP3(newClient)
-		return nil, fmt.Errorf("l4 proxy closed")
-	}
-	if p.client != nil {
-		current := p.client
-		p.connMu.Unlock()
-		closeL4HTTP3(newClient)
-		return current, nil
-	}
-	p.client = newClient
-	p.connMu.Unlock()
 
-	return newClient, nil
+		return newClient, nil
+	}
 }
 
 func (p *L4Proxy) recordStreamDialErr(ctx context.Context, h3Client *l4HTTP3Client, err error) {

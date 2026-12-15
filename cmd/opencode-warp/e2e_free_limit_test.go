@@ -249,10 +249,14 @@ func TestBunSessionConnectIdentity(t *testing.T) {
 	script := `
 import plugin from ` + jsonQuote(pluginPath) + `;
 await plugin.setup({});
-await Promise.all(["x-opencode-session", "x-session-id", "x-session-affinity", "x-opencode-session-id"].map(async (name, i) => {
+await Promise.all([
+  { hdr: { "x-opencode-session": "ses_0", "x-opencode-project": "shared" } },
+  { hdr: { "x-opencode-session-id": "ses_3", "x-opencode-project": "shared" } },
+  { hdr: { "x-session-id": "ignored_1", "x-opencode-project": "shared" } },
+].map(async ({ hdr }) => {
   try {
     await fetch("https://example.invalid/model", {
-      headers: { [name]: "ses_" + i, "x-opencode-project": "shared" },
+      headers: hdr,
       signal: AbortSignal.timeout(2000),
     });
   } catch {}
@@ -261,7 +265,7 @@ await Promise.all(["x-opencode-session", "x-session-id", "x-session-affinity", "
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bun", "-e", script)
-	cmd.Env = append(cmd.Environ(), "HTTPS_PROXY=http://"+ln.Addr().String(), "NO_PROXY=", "no_proxy=")
+	cmd.Env = append(cmd.Environ(), "OPENCODE_WARP_PROXY=http://"+ln.Addr().String(), "NO_PROXY=", "no_proxy=")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("bun error: %v %s", err, out)
 	}
@@ -272,10 +276,13 @@ await Promise.all(["x-opencode-session", "x-session-id", "x-session-affinity", "
 	for k := range keys {
 		seen[k] = true
 	}
-	for _, id := range []string{"ses_0", "ses_1", "ses_2", "ses_3"} {
+	for _, id := range []string{"ses_0", "ses_3", "shared"} {
 		if !seen[id] {
 			t.Fatalf("missing %s in CONNECT identities %v", id, seen)
 		}
+	}
+	if seen["ignored_1"] {
+		t.Fatalf("unexpected generic x-session-id in CONNECT identities %v", seen)
 	}
 }
 

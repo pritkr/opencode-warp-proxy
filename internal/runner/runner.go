@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -64,10 +66,56 @@ func MergeNoProxy(defaults string, existing ...string) string {
 	return strings.Join(merged, ",")
 }
 
-// BuildEnv returns a copy of base with HTTP_PROXY, HTTPS_PROXY, and NO_PROXY set
-// for proxyAddr, and ALL_PROXY stripped.
+// IsLoopbackProxyValue reports whether raw is a proxy URL or host:port
+// pointing at a local loopback/unspecified address (127.0.0.0/8, ::1, ::,
+// localhost, or *.localhost). Non-loopback corporate proxies return false.
+func IsLoopbackProxyValue(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if !strings.Contains(s, "://") {
+		if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil {
+			return ip.IsLoopback() || ip.IsUnspecified()
+		}
+		if h, _, err := net.SplitHostPort(s); err == nil {
+			s = "http://" + net.JoinHostPort(strings.Trim(h, "[]"), "80")
+		} else {
+			s = "http://" + s
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.Trim(u.Hostname(), "[]")), ".")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	return false
+}
+
+// BuildEnv returns a copy of base with OPENCODE_WARP_PROXY set for proxyAddr
+// and ALL_PROXY stripped. When OPENCODE_WARP_GLOBAL_PROXY=1 is present in base,
+// legacy HTTP_PROXY, HTTPS_PROXY, and NO_PROXY (plus lowercase variants) are
+// also injected; otherwise, only loopback HTTP(S)_PROXY values are stripped so
+// non-loopback corporate proxies and existing NO_PROXY entries stay intact.
 func BuildEnv(base []string, proxyAddr string) []string {
-	out := make([]string, 0, len(base)+6)
+	global := false
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(k, "OPENCODE_WARP_GLOBAL_PROXY") {
+			global = strings.TrimSpace(v) == "1"
+		}
+	}
+
+	out := make([]string, 0, len(base)+7)
 	var existingNoProxy []string
 	for _, entry := range base {
 		k, v, ok := strings.Cut(entry, "=")
@@ -75,10 +123,20 @@ func BuildEnv(base []string, proxyAddr string) []string {
 			continue
 		}
 		upper := strings.ToUpper(k)
-		if upper == "NO_PROXY" && v != "" {
-			existingNoProxy = append(existingNoProxy, v)
-		}
 		if _, strip := strippedEnvKeys[upper]; strip {
+			continue
+		}
+		if upper == "OPENCODE_WARP_PROXY" {
+			continue
+		}
+		if global {
+			if upper == "NO_PROXY" && v != "" {
+				existingNoProxy = append(existingNoProxy, v)
+			}
+			if upper == "HTTP_PROXY" || upper == "HTTPS_PROXY" || upper == "NO_PROXY" {
+				continue
+			}
+		} else if (upper == "HTTP_PROXY" || upper == "HTTPS_PROXY") && IsLoopbackProxyValue(v) {
 			continue
 		}
 		out = append(out, entry)
@@ -86,15 +144,18 @@ func BuildEnv(base []string, proxyAddr string) []string {
 
 	proxyURL := normalizeProxyURL(proxyAddr)
 	if proxyURL != "" {
-		noProxy := MergeNoProxy(NoProxyList, existingNoProxy...)
-		out = append(out,
-			"HTTP_PROXY="+proxyURL,
-			"HTTPS_PROXY="+proxyURL,
-			"NO_PROXY="+noProxy,
-			"http_proxy="+proxyURL,
-			"https_proxy="+proxyURL,
-			"no_proxy="+noProxy,
-		)
+		out = append(out, "OPENCODE_WARP_PROXY="+proxyURL)
+		if global {
+			noProxy := MergeNoProxy(NoProxyList, existingNoProxy...)
+			out = append(out,
+				"HTTP_PROXY="+proxyURL,
+				"HTTPS_PROXY="+proxyURL,
+				"NO_PROXY="+noProxy,
+				"http_proxy="+proxyURL,
+				"https_proxy="+proxyURL,
+				"no_proxy="+noProxy,
+			)
+		}
 	}
 	return out
 }

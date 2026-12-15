@@ -3,6 +3,8 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -320,5 +322,124 @@ func TestControlRotateAcceptsEmptyKeyAndSeparatesFailoverBucket(t *testing.T) {
 	}
 	if failoverCalls.Load() != 1 || rotateCalls.Load() != 2 {
 		t.Fatalf("calls failover=%d rotate=%d, want 1/2", failoverCalls.Load(), rotateCalls.Load())
+	}
+}
+
+func TestControlRotateCoalescesInflightAndFlagsFailedCooldown(t *testing.T) {
+	addr := newTestAddr(t, "coalesce.sock")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv, err := NewServer(addr, Config{
+		Cooldown: 200 * time.Millisecond,
+		OnRotate: func(_ context.Context) (RotateResponse, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(started)
+				<-release
+				return RotateResponse{Rotated: true, SessionID: "s-new"}, nil
+			}
+			return RotateResponse{}, errors.New("upstream exhausted")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var wg sync.WaitGroup
+	var r1, r2 RotateResponse
+	var e1, e2 error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		r1, e1 = Rotate(addr)
+	}()
+	<-started
+	go func() {
+		defer wg.Done()
+		r2, e2 = Rotate(addr)
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if e1 != nil || e2 != nil {
+		t.Fatalf("errors e1=%v e2=%v", e1, e2)
+	}
+	if !r1.Rotated || r1.SessionID != "s-new" {
+		t.Fatalf("r1 = %+v, want Rotated=true SessionID=s-new", r1)
+	}
+	if r2.Rotated || !r2.Debounced || r2.SessionID != "s-new" {
+		t.Fatalf("r2 = %+v, want coalesced Debounced=true SessionID=s-new", r2)
+	}
+
+	// Wait for cooldown to expire, then fail and verify Failed=true during cooldown.
+	time.Sleep(250 * time.Millisecond)
+	if _, err := Rotate(addr); err == nil {
+		t.Fatalf("expected error on 2nd rotate")
+	}
+	rFailCool, err := Rotate(addr)
+	if err != nil {
+		t.Fatalf("cooldown call after failure returned error: %v", err)
+	}
+	if !rFailCool.Debounced || !rFailCool.Failed {
+		t.Fatalf("rFailCool = %+v, want Debounced=true Failed=true", rFailCool)
+	}
+}
+
+func TestForceRotateBypassesCooldownAndEmptyFailoverKeyAllowed(t *testing.T) {
+	addr := newTestAddr(t, "force.sock")
+	var rotCalls, failCalls atomic.Int32
+	srv, err := NewServer(addr, Config{
+		Cooldown: 5 * time.Second,
+		OnRotateKey: func(_ context.Context, key string) (RotateResponse, error) {
+			n := rotCalls.Add(1)
+			return RotateResponse{Rotated: true, SessionID: fmt.Sprintf("r%d", n)}, nil
+		},
+		OnFailover: func(_ context.Context, key string) (RotateResponse, error) {
+			n := failCalls.Add(1)
+			return RotateResponse{Rotated: true, SessionID: fmt.Sprintf("f%d", n)}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	postRaw := func(path, body string) (int, RotateResponse) {
+		client, baseURL, token, err := newControlClient(addr)
+		if err != nil {
+			t.Fatalf("newControlClient: %v", err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, baseURL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var out RotateResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	if code, out := postRaw("/rotate", `{"key":"ses1"}`); code != 200 || !out.Rotated {
+		t.Fatalf("first rotate = (%d, %+v)", code, out)
+	}
+	if code, out := postRaw("/rotate", `{"key":"ses1"}`); code != 200 || !out.Debounced {
+		t.Fatalf("normal second rotate within cooldown = (%d, %+v), want debounced", code, out)
+	}
+	if code, out := postRaw("/rotate", `{"key":"ses1","force":true}`); code != 200 || !out.Rotated {
+		t.Fatalf("forced second rotate within cooldown = (%d, %+v), want rotated", code, out)
+	}
+	if code, out := postRaw("/failover", `{"key":""}`); code != 200 || !out.Rotated {
+		t.Fatalf("unkeyed failover = (%d, %+v), want 200 rotated", code, out)
+	}
+	if rotCalls.Load() != 2 || failCalls.Load() != 1 {
+		t.Fatalf("calls rot=%d fail=%d, want 2/1", rotCalls.Load(), failCalls.Load())
 	}
 }

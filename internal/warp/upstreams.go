@@ -204,7 +204,7 @@ type tcpDialFunc func(ctx context.Context, network, addr string) (net.Conn, erro
 func parseUpstreamTCPDialer(rawURL string) (tcpDialFunc, string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
-		return nil, "", fmt.Errorf("invalid upstream proxy %q", rawURL)
+		return nil, "", fmt.Errorf("invalid upstream proxy %q", redactProxyLabel(rawURL))
 	}
 	scheme := strings.ToLower(u.Scheme)
 	label := redactProxyLabel(rawURL)
@@ -472,12 +472,29 @@ func ipSubnet24(rawIP string) string {
 // proxy (SOCKS5/HTTP), exposing a userspace netstack DialContext without root.
 type chainedWarpDialer struct {
 	tnet       *netstack.Net
+	releaseTun chan struct{}
 	cancel     context.CancelFunc
 	doneCh     chan struct{}
 	lifetime   context.Context
 	ready      atomic.Bool
+	dead       atomic.Bool
 	reconnects atomic.Uint64
 	closeOnce  sync.Once
+}
+
+func isFatalInitialChainedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "x509:") ||
+		strings.Contains(msg, "tls: access denied") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "general SOCKS server failure") ||
+		strings.Contains(msg, "407 Proxy Authentication Required") ||
+		strings.Contains(msg, "403 Forbidden") ||
+		strings.Contains(msg, "no route to host") ||
+		strings.Contains(msg, "network is unreachable")
 }
 
 func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity, ep *net.TCPAddr, proxyURL string) (sessionDialer, error) {
@@ -503,9 +520,21 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 
 	tctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan struct{})
+	fatalCh := make(chan struct{})
 	doneCh := make(chan struct{})
+	releaseTun := make(chan struct{})
 	var readyOnce sync.Once
-	d := &chainedWarpDialer{tnet: tnet, cancel: cancel, lifetime: tctx, doneCh: doneCh}
+	var fatalOnce sync.Once
+	var everReady atomic.Bool
+	var lastErrMu sync.Mutex
+	var lastDialErr error
+	d := &chainedWarpDialer{
+		tnet:       tnet,
+		releaseTun: releaseTun,
+		cancel:     cancel,
+		lifetime:   tctx,
+		doneCh:     doneCh,
+	}
 
 	go func() {
 		defer close(doneCh)
@@ -528,20 +557,41 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 			MTU:              1280,
 			AlwaysReconnect:  true,
 			ReconnectDelay:   500 * time.Millisecond,
-			EstablishTimeout: 8 * time.Second,
+			EstablishTimeout: 4 * time.Second,
 			KeepalivePeriod:  30 * time.Second,
 			Device:           api.NewNetstackAdapter(tunDev),
-			CloseDevice:      func() { _ = tunDev.Close() },
+			// Keep readDevice draining tunDev until Pool closes all tracked conns
+			// and invokes chainedWarpDialer.Close(), preventing netstack WriteNotify
+			// "send on closed channel" panics during outage/flap retirement.
+			CloseDevice: func() {
+				<-releaseTun
+				_ = tunDev.Close()
+			},
+			OnConnectError: func(err error) bool {
+				lastErrMu.Lock()
+				lastDialErr = err
+				lastErrMu.Unlock()
+				if !everReady.Load() && isFatalInitialChainedErr(err) {
+					d.dead.Store(true)
+					fatalOnce.Do(func() { close(fatalCh) })
+					return true
+				}
+				return false
+			},
 			OnUnavailable: func() {
 				d.ready.Store(false)
 				if tctx.Err() == nil {
-					outage = time.AfterFunc(30*time.Second, cancel)
+					outage = time.AfterFunc(30*time.Second, func() {
+						d.dead.Store(true)
+						cancel()
+					})
 				}
 			},
 			OnReady: func() {
 				now := time.Now()
 				if outage != nil {
 					if !outage.Stop() {
+						d.dead.Store(true)
 						cancel()
 						return
 					}
@@ -553,20 +603,22 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 						rapidFlaps = 0
 					}
 					if rapidFlaps >= 3 {
+						d.dead.Store(true)
 						cancel()
 						return
 					}
 				}
 				lastReady = now
+				everReady.Store(true)
 				d.ready.Store(true)
 				readyOnce.Do(func() { close(readyCh) })
 			},
 		})
 	}()
 
-	waitDur := 8 * time.Second
+	waitDur := 4500 * time.Millisecond
 	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl) - 4*time.Second; rem > 2*time.Second && rem < waitDur {
+		if rem := time.Until(dl) - 3*time.Second; rem > 1500*time.Millisecond && rem < waitDur {
 			waitDur = rem
 		}
 	}
@@ -575,20 +627,42 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 	select {
 	case <-readyCh:
 		return d, nil
+	case <-fatalCh:
+		_ = d.Close()
+		lastErrMu.Lock()
+		cause := lastDialErr
+		lastErrMu.Unlock()
+		if cause != nil {
+			return nil, fmt.Errorf("chained %s tunnel failed: %w", label, cause)
+		}
+		return nil, fmt.Errorf("chained %s tunnel failed", label)
 	case <-doneCh:
+		_ = d.Close()
+		lastErrMu.Lock()
+		cause := lastDialErr
+		lastErrMu.Unlock()
+		if cause != nil {
+			return nil, fmt.Errorf("chained %s tunnel failed: %w", label, cause)
+		}
 		return nil, fmt.Errorf("chained %s tunnel stopped before readiness", label)
 	case <-waitCtx.Done():
 		_ = d.Close()
+		lastErrMu.Lock()
+		cause := lastDialErr
+		lastErrMu.Unlock()
+		if cause != nil && ctx.Err() == nil {
+			return nil, fmt.Errorf("chained %s tunnel timeout: %w", label, cause)
+		}
 		return nil, fmt.Errorf("chained %s tunnel timeout: %w", label, waitCtx.Err())
 	}
 }
 
 func (c *chainedWarpDialer) Healthy() bool {
-	return c.ready.Load() && c.lifetime.Err() == nil
+	return c.ready.Load() && !c.dead.Load() && c.lifetime.Err() == nil
 }
 
 func (c *chainedWarpDialer) Reconnecting() bool {
-	return !c.ready.Load() && c.lifetime.Err() == nil
+	return !c.ready.Load() && !c.dead.Load() && c.lifetime.Err() == nil
 }
 
 func (c *chainedWarpDialer) ReconnectCount() uint64 { return c.reconnects.Load() }
@@ -602,7 +676,9 @@ func (c *chainedWarpDialer) DialContext(ctx context.Context, target string) (net
 
 func (c *chainedWarpDialer) Close() error {
 	c.closeOnce.Do(func() {
+		c.dead.Store(true)
 		c.cancel()
+		close(c.releaseTun)
 		select {
 		case <-c.doneCh:
 		case <-time.After(250 * time.Millisecond):

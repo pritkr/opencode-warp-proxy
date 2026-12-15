@@ -45,7 +45,7 @@ func TestServiceAndRepairCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadServiceProxy: %v", err)
 	}
-	if env["HTTP_PROXY"] != "http://127.0.0.1:18118" || env["HTTPS_PROXY"] != "http://127.0.0.1:18118" {
+	if env["OPENCODE_WARP_PROXY"] != "http://127.0.0.1:18118" || env["HTTP_PROXY"] != "" || env["HTTPS_PROXY"] != "" {
 		t.Fatalf("unexpected service env: %+v", env)
 	}
 	if !checkStrandedServiceEnv() {

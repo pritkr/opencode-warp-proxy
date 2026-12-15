@@ -185,12 +185,23 @@ func allDigits(s string) bool {
 }
 
 // buildEndpoints derives the session endpoint cycle from the profile:
-// peer IPv4, peer IPv6, then the H2 IPv4 anycast IP — all on UDP/443,
-// deduplicated by label.
+// IPv4 endpoints first (peer IPv4, H2 IPv4, and sibling anycast IPv4 when both
+// match), then peer IPv6 — all on UDP/443, deduplicated by label.
 func buildEndpoints(cfg usqueconfig.Config) []endpoint {
+	candidates := []string{cfg.EndpointV4, cfg.EndpointH2V4}
+	if cfg.EndpointH2V4 != "" && strings.TrimSpace(cfg.EndpointV4) == strings.TrimSpace(cfg.EndpointH2V4) {
+		switch strings.TrimSpace(cfg.EndpointV4) {
+		case "162.159.198.2":
+			candidates = append(candidates, "162.159.198.1")
+		case "162.159.198.1":
+			candidates = append(candidates, "162.159.198.2")
+		}
+	}
+	candidates = append(candidates, cfg.EndpointV6)
+
 	var eps []endpoint
 	seen := map[string]bool{}
-	for _, ipStr := range []string{cfg.EndpointV4, cfg.EndpointV6, cfg.EndpointH2V4} {
+	for _, ipStr := range candidates {
 		ip := net.ParseIP(strings.TrimSpace(ipStr))
 		if ip == nil {
 			continue

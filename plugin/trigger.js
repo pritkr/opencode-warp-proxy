@@ -3,24 +3,33 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|used today's free messages|provider\.free-limit|not available in your country|Too Many Requests|QuotaExceeded|\b(?:status(?:Code)?["']?\s*[:=]\s*|HTTP[/\s\d.]*)429\b/i;
-const TRANSIENT_RE = /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_PROXY_TUNNEL|502 Bad Gateway|Endpoint is unavailable|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
+const QUOTA_RE = /FreeUsageLimitError|Free usage limit reached|used today's free messages|provider\.free-limit|not available in your country|Too Many Requests|QuotaExceeded|rate_limit_exceeded|RateLimitError|RESOURCE_EXHAUSTED|\b(?:status(?:Code|_code)?|code)["']?\s*[:=]\s*429\b|HTTP[/\s\d.]*429\b/i;
+const TRANSIENT_RE = /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ERR_PROXY_TUNNEL|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|overloaded_error|Endpoint is unavailable|socket connection was closed unexpectedly|Connection lost while reading|Invalid chunk body|Transport: error/i;
 const DEBOUNCE_MS = 250;
 const RESUME_COOLDOWN_MS = 500;
 const MAX_CONSECUTIVE_RESUMES = 8;
+const COUNT_RESET_IDLE_MS = 60_000;
+const HTTP_INPLACE_RETRIES = 3;
+const HTTP_HEADER_TIMEOUT_MS = 35_000;
 const RECONNECT_MS = 1000;
 const MAX_SESSIONS = 1024;
+const LOCK_PRUNE_AGE_MS = 10 * 60 * 1000;
 
 const SHARED = (globalThis.__opencodeWarpTrigger ??= {
   saltByKey: new Map(),
   origProjectByKey: new Map(),
+  rekeyedToOrigProj: new Map(),
+  rekeyedToOrigKey: new Map(),
   lastRotateByKey: new Map(),
   rotatePromises: new Map(),
   resumeState: new Map(),
   rekeyedProjects: new Set(),
   fetchWrapped: false,
+  setupLogged: false,
+  locksPruned: false,
   gen: 0,
   hookedSessions: new WeakSet(),
+  handlers: {},
 });
 
 function readHeaderValue(headers, name) {
@@ -76,8 +85,6 @@ function readSessionKey(headers) {
   return (
     readHeaderValue(headers, "x-opencode-session-id") ||
     readHeaderValue(headers, "x-opencode-session") ||
-    readHeaderValue(headers, "x-session-affinity") ||
-    readHeaderValue(headers, "x-session-id") ||
     readHeaderValue(headers, "x-opencode-project") ||
     ""
   );
@@ -87,28 +94,66 @@ function readExplicitSessionKey(headers) {
   return (
     readHeaderValue(headers, "x-opencode-session-id") ||
     readHeaderValue(headers, "x-opencode-session") ||
-    readHeaderValue(headers, "x-session-affinity") ||
-    readHeaderValue(headers, "x-session-id") ||
     ""
   );
 }
 
+function boundedSet(map, k, v) {
+  if (map.size >= MAX_SESSIONS && !map.has(k)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(k, v);
+}
+
 function rotateSalt(key) {
   if (!key) return;
-  if (SHARED.saltByKey.size >= MAX_SESSIONS && !SHARED.saltByKey.has(key)) {
-    const oldest = SHARED.saltByKey.keys().next().value;
-    if (oldest !== undefined) SHARED.saltByKey.delete(oldest);
-  }
-  SHARED.saltByKey.set(key, crypto.randomBytes(16).toString("hex"));
+  boundedSet(SHARED.saltByKey, key, crypto.randomBytes(16).toString("hex"));
 }
 
 function rekeyProject(proj, key) {
-  const salt = (key && SHARED.saltByKey.get(key)) || "";
+  if (!key) return proj;
+  let salt = SHARED.saltByKey.get(key) || "";
+  if (!salt) {
+    rotateSalt(key);
+    salt = SHARED.saltByKey.get(key) || "";
+  }
   if (!salt) return proj;
-  return crypto.createHmac("sha256", salt).update(proj).digest("hex");
+  const hashed = crypto.createHmac("sha256", salt).update(proj).digest("hex");
+  boundedSet((SHARED.rekeyedToOrigProj ??= new Map()), hashed, proj);
+  boundedSet((SHARED.rekeyedToOrigKey ??= new Map()), hashed, key);
+  return hashed;
+}
+
+function resolveOrigProj(proj) {
+  if (!proj) return "";
+  return SHARED.rekeyedToOrigProj?.get(proj) || proj;
+}
+
+function resolveOrigKey(rawKey) {
+  if (!rawKey) return "";
+  return SHARED.rekeyedToOrigKey?.get(rawKey) || rawKey;
 }
 
 let serviceProxyCache = { at: 0, val: "" };
+
+function invalidateProxyCache() {
+  serviceProxyCache.at = 0;
+}
+
+function isProxyError(err) {
+  const code = String(err?.code || "");
+  const msg = String(err?.message || "");
+  return /ECONNREFUSED|ERR_PROXY_TUNNEL|ERR_PROXY_CONNECTION_FAILED/i.test(code) ||
+    /ECONNREFUSED|ERR_PROXY_TUNNEL|ERR_PROXY_CONNECTION_FAILED/i.test(msg);
+}
+
+const IPV4_LOOPBACK_RE = /^127\.(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.(?:25[0-5]|2[0-4]\d|[01]?\d?\d)$/;
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  return h === "localhost" || h.endsWith(".localhost") || IPV4_LOOPBACK_RE.test(h) || h === "::1";
+}
 
 function serviceProxyFromConfig() {
   const now = Date.now();
@@ -118,7 +163,13 @@ function serviceProxyFromConfig() {
     const cfgDir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
     const raw = fs.readFileSync(path.join(cfgDir, "opencode", "service.json"), "utf8");
     const env = JSON.parse(raw)?.env;
-    const val = env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || "";
+    const val =
+      env?.OPENCODE_WARP_PROXY ||
+      env?.HTTPS_PROXY ||
+      env?.https_proxy ||
+      env?.HTTP_PROXY ||
+      env?.http_proxy ||
+      "";
     serviceProxyCache.val = typeof val === "string" ? val : "";
   } catch {
     serviceProxyCache.val = "";
@@ -127,46 +178,67 @@ function serviceProxyFromConfig() {
 }
 
 function localProxyAuthority() {
-  const raw =
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    serviceProxyFromConfig() ||
-    "";
-  if (!raw) return "";
-  try {
-    const u = new URL(raw);
-    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    if (h !== "127.0.0.1" && h !== "localhost" && h !== "::1") return "";
-    return u.port ? `${u.hostname}:${u.port}` : u.host;
-  } catch {
-    return "";
+  const candidates = [
+    process.env.OPENCODE_WARP_PROXY,
+    serviceProxyFromConfig(),
+    process.env.HTTPS_PROXY,
+    process.env.https_proxy,
+    process.env.HTTP_PROXY,
+    process.env.http_proxy,
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const u = new URL(raw);
+      if (!isLoopbackHost(u.hostname)) continue;
+      const port = u.port || (u.protocol === "https:" ? "443" : "80");
+      return `${u.hostname}:${port}`;
+    } catch {}
   }
+  return "";
 }
 
 const ORIG_FETCH = (SHARED.origFetch ??= globalThis.fetch);
 
-function buildProxyUrl(rawUrl, initHeaders, inputHeaders) {
+function buildProxyUrl(rawUrl, initHeaders, inputHeaders, { allowUnkeyed = false, resolvedKey = "" } = {}) {
   const authority = localProxyAuthority();
-  if (!authority) return "";
-  if (!rawUrl || !rawUrl.startsWith("https://") || !URL.canParse(rawUrl)) return "";
-  const host = new URL(rawUrl).hostname.toLowerCase();
-  if (["127.0.0.1", "localhost", "[::1]"].includes(host)) return "";
-  const key = readSessionKey(initHeaders) || readSessionKey(inputHeaders);
-  return key ? `http://${encodeURIComponent(key)}:x@${authority}` : "";
+  if (!authority || !rawUrl) return "";
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (isLoopbackHost(host) || host === "::" || host === "0.0.0.0") return "";
+  if ((host === "opencode.ai" || host.endsWith(".opencode.ai")) && u.pathname.replace(/\/+$/, "") === "/v2/cli.json") {
+    return "";
+  }
+  const key = resolvedKey || resolveOrigKey(readSessionKey(initHeaders) || readSessionKey(inputHeaders));
+  if (key) return `http://${encodeURIComponent(key)}:x@${authority}`;
+  if (u.protocol !== "https:") return "";
+  return allowUnkeyed ? `http://${authority}` : "";
 }
 
 function installFetchWrapper() {
   if (SHARED.fetchWrapped || typeof ORIG_FETCH !== "function") return;
   SHARED.fetchWrapped = true;
   globalThis.fetch = function wrappedWarpFetch(input, init) {
+    let proxy = "";
     if (init?.proxy === undefined) {
       const rawUrl = input instanceof URL ? input.href : (typeof input === "string" ? input : input?.url || "");
-      const proxy = buildProxyUrl(rawUrl, init?.headers, input?.headers);
+      proxy = buildProxyUrl(rawUrl, init?.headers, input?.headers);
       if (proxy) init = { ...init, proxy };
     }
-    return ORIG_FETCH.call(this, input, init);
+    const res = ORIG_FETCH.call(this, input, init);
+    if (proxy && res && typeof res.catch === "function") {
+      return res.catch((err) => {
+        if (isProxyError(err)) invalidateProxyCache();
+        throw err;
+      });
+    }
+    return res;
   };
 }
 
@@ -220,12 +292,14 @@ function claimResumeSlot(sessionID, now) {
   } catch {
     try {
       const st = fs.statSync(mtxPath);
-      if (Date.now() - st.mtimeMs <= 5000) return false;
+      if (Date.now() - st.mtimeMs <= 5000) {
+        return { ok: false, retryInMs: 40 + Math.floor(Math.random() * 30) };
+      }
       fs.unlinkSync(mtxPath);
       const mfd = fs.openSync(mtxPath, "wx", 0o600);
       fs.closeSync(mfd);
     } catch {
-      return false;
+      return { ok: false, retryInMs: 40 + Math.floor(Math.random() * 30) };
     }
   }
   try {
@@ -233,11 +307,13 @@ function claimResumeSlot(sessionID, now) {
     try {
       ts = Number(fs.readFileSync(lockPath, "utf8")) || 0;
     } catch {}
-    if (ts && now - ts < RESUME_COOLDOWN_MS) return false;
+    if (ts && now - ts < RESUME_COOLDOWN_MS) {
+      return { ok: false, retryInMs: Math.max(25, RESUME_COOLDOWN_MS - (now - ts)) };
+    }
     fs.writeFileSync(lockPath, String(now), { mode: 0o600 });
-    return true;
+    return { ok: true, retryInMs: 0 };
   } catch {
-    return false;
+    return { ok: false, retryInMs: 50 };
   } finally {
     try { fs.unlinkSync(mtxPath); } catch {}
   }
@@ -286,6 +362,24 @@ function clearTurnActive(sid) {
   writeActiveTurns(turns);
 }
 
+function pruneStaleResumeLocks() {
+  if (SHARED.locksPruned) return;
+  SHARED.locksPruned = true;
+  try {
+    const dir = os.tmpdir();
+    const cutoff = Date.now() - LOCK_PRUNE_AGE_MS;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith("opencode-warp-resume-") || (!name.endsWith(".lock") && !name.endsWith(".lock.mtx"))) {
+        continue;
+      }
+      const p = path.join(dir, name);
+      try {
+        if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p);
+      } catch {}
+    }
+  } catch {}
+}
+
 function defaultControlPath() {
   if (process.platform !== "win32") {
     const uid = typeof process.getuid === "function" ? process.getuid() : 0;
@@ -295,24 +389,24 @@ function defaultControlPath() {
   return path.join(base, "opencode-warp", "control.json");
 }
 
-async function controlPost(endpoint, key, signal) {
+async function controlPost(endpoint, key, signal, force = false) {
   const file = process.env.OPENCODE_WARP_CONTROL || defaultControlPath();
-  const body = JSON.stringify({ key: key || "" });
-  const headers = { "Content-Type": "application/json" };
-  const opts = { method: "POST", signal, body, headers, proxy: null };
-  let url = `http://localhost${endpoint}`;
-  if (/^https?:\/\//i.test(file)) {
-    url = new URL(endpoint, file).toString();
-  } else if (fs.statSync(file).isSocket()) {
-    opts.unix = file;
-  } else {
-    const { addr, token } = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(addr) || !token) throw Error("invalid control address");
-    url = `http://${addr}${endpoint}`;
-    headers.Authorization = `Bearer ${token}`;
-  }
-  for (let attempt = 0; attempt < 4; attempt++) {
+  const body = JSON.stringify(force ? { key: key || "", force: true } : { key: key || "" });
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
+      const headers = { "Content-Type": "application/json" };
+      const opts = { method: "POST", signal, body, headers, proxy: null };
+      let url = `http://localhost${endpoint}`;
+      if (/^https?:\/\//i.test(file)) {
+        url = new URL(endpoint, file).toString();
+      } else if (fs.statSync(file).isSocket()) {
+        opts.unix = file;
+      } else {
+        const { addr, token } = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (!/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(addr) || !token) throw Error("invalid control address");
+        url = `http://${addr}${endpoint}`;
+        headers.Authorization = `Bearer ${token}`;
+      }
       const res = await ORIG_FETCH(url, opts);
       const text = await res.text().catch(() => "");
       let reply = {};
@@ -320,9 +414,10 @@ async function controlPost(endpoint, key, signal) {
       return { res, text, reply };
     } catch (err) {
       const msg = String(err?.message || err);
-      const transient = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket connection was closed/i.test(msg);
-      if (!transient || attempt === 3 || signal?.aborted) throw err;
-      await new Promise((r) => setTimeout(r, 15 * (attempt + 1) + Math.floor(Math.random() * 25)));
+      const code = String(err?.code || "");
+      const transient = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAGAIN|ECONNABORTED|EPIPE|ENOENT|socket connection was closed/i.test(`${code} ${msg}`);
+      if (!transient || attempt === 4 || signal?.aborted) throw err;
+      await new Promise((r) => setTimeout(r, 20 * (attempt + 1) + Math.floor(Math.random() * 30)));
     }
   }
 }
@@ -340,14 +435,14 @@ function awaitWithAbort(promise, signal) {
   });
 }
 
-async function performControlAction(endpoint, reason, key = "", signal) {
+async function performControlAction(endpoint, reason, key = "", signal, { force = false } = {}) {
   if (signal?.aborted) return "failed";
   const k = `${endpoint}:${key || "_global"}`;
   const inFlight = SHARED.rotatePromises.get(k);
   if (inFlight) return awaitWithAbort(inFlight, signal);
   const now = Date.now();
   const last = SHARED.lastRotateByKey.get(k) || 0;
-  if (now - last < DEBOUNCE_MS) return "debounced";
+  if (!force && now - last < DEBOUNCE_MS) return "debounced";
   SHARED.lastRotateByKey.set(k, now);
   if (SHARED.lastRotateByKey.size > MAX_SESSIONS) {
     for (const [ek, ts] of SHARED.lastRotateByKey) {
@@ -355,11 +450,13 @@ async function performControlAction(endpoint, reason, key = "", signal) {
     }
   }
   const p = (async () => {
+    const t0 = Date.now();
     try {
-      const { res, text, reply } = await controlPost(endpoint, key, AbortSignal.timeout(45_000));
-      auditLog(`${endpoint.slice(1)} reason=${reason} key=${key || "_global"} status=${res?.status} body=${text.trim()}`);
-      const rotated = Boolean(res?.ok && reply?.rotated);
-      const debounced = Boolean(res?.ok && reply?.debounced);
+      const { res, text, reply } = await controlPost(endpoint, key, AbortSignal.timeout(45_000), force);
+      auditLog(`${endpoint.slice(1)} reason=${reason} key=${key || "_global"} status=${res?.status} ms=${Date.now() - t0} body=${text.trim()}`);
+      const failedCooldown = Boolean(reply?.failed);
+      const rotated = Boolean(res?.ok && reply?.rotated && !failedCooldown);
+      const debounced = Boolean(res?.ok && reply?.debounced && !failedCooldown);
       if ((rotated || debounced) && endpoint === "/rotate" && key) {
         rotateSalt(key);
         if (SHARED.rekeyedProjects.size >= MAX_SESSIONS) {
@@ -401,9 +498,17 @@ function remember(sid, executionID) {
     }
     if (SHARED.resumeState.size >= MAX_SESSIONS) return;
   }
-  const state = { executionID, count: 0, timer: null, sending: false, stopped: false };
+  const state = { executionID, count: 0, lastFailAt: 0, timer: null, sending: false, stopped: false };
   SHARED.resumeState.set(sid, state);
   return state;
+}
+
+function safeStringify(v) {
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return "";
+  }
 }
 
 function handleEvent(ev, ctx) {
@@ -420,6 +525,7 @@ function handleEvent(ev, ctx) {
     const next = remember(sid, executionID);
     if (next && state && !state.stopped) {
       next.count = state.count;
+      next.lastFailAt = state.lastFailAt;
     }
     markTurnActive(sid);
     return;
@@ -432,10 +538,12 @@ function handleEvent(ev, ctx) {
       if (type === "session.execution.succeeded" && state.count && !state.stopped) {
         auditLog(`recovery_ok sid=${sid} attempts=${state.count}`);
       }
-      if (type === "session.execution.succeeded" && !state.sending) {
+      if (!state.sending) {
         clearResumeSlot(sid);
       }
       state.stopped = true;
+    } else {
+      clearResumeSlot(sid);
     }
     clearTurnActive(sid);
     return;
@@ -444,13 +552,21 @@ function handleEvent(ev, ctx) {
   const retrying = type === "session.status" && payload?.status?.type === "retry";
   if (!retrying && type !== "session.execution.failed" && type !== "session.error") return;
   const error = payload.error ?? payload.status ?? payload;
-  const message = [error?.name, error?.type, error?.message, JSON.stringify(payload)].join(" ");
+  const message = [error?.name, error?.type, error?.message, safeStringify(payload)].join(" ");
   const isQuota = QUOTA_RE.test(message);
   const isTransient = TRANSIENT_RE.test(message);
-  if (!isQuota && !isTransient) return;
+  if (!isQuota && !isTransient) {
+    if (type === "session.execution.failed") clearTurnActive(sid);
+    return;
+  }
 
   state ??= remember(sid, executionID);
   if (!state || state.stopped) return;
+  const nowFail = Date.now();
+  if (state.lastFailAt && nowFail - state.lastFailAt > COUNT_RESET_IDLE_MS) {
+    state.count = 0;
+  }
+  state.lastFailAt = nowFail;
 
   const endpoint = isQuota ? "/rotate" : "/failover";
 
@@ -463,6 +579,7 @@ function handleEvent(ev, ctx) {
   if (!ctx.session?.prompt || state.sending || state.timer != null) return;
   if (state.count >= MAX_CONSECUTIVE_RESUMES) {
     state.stopped = true;
+    clearResumeSlot(sid);
     clearTurnActive(sid);
     auditLog(`resume_stop sid=${sid} reason=budget`);
     void performControlAction(endpoint, type || "event", sid);
@@ -472,10 +589,20 @@ function handleEvent(ev, ctx) {
   const backoff = [0, 50, 150, 350][Math.min(state.count, 3)];
   const delay = state.count === 0 ? 0 : backoff + Math.floor(Math.random() * 25);
   auditLog(`retry_scheduled sid=${sid} delay_ms=${delay} reason=${isQuota ? "quota" : "transport"}`);
+  let lockDefers = 0;
   const resume = async () => {
     if (state.stopped || SHARED.resumeState.get(sid) !== state) return;
     state.timer = null;
-    if (SHARED.resumeState.get(sid) !== state || state.stopped || !claimResumeSlot(sid, Date.now())) return;
+    if (SHARED.resumeState.get(sid) !== state || state.stopped) return;
+    const claim = claimResumeSlot(sid, Date.now());
+    if (!claim.ok) {
+      if (++lockDefers <= 10 && !state.stopped && SHARED.resumeState.get(sid) === state) {
+        state.timer = setTimeout(resume, claim.retryInMs);
+      } else {
+        clearTurnActive(sid);
+      }
+      return;
+    }
     state.sending = true;
     state.count++;
     const controller = state.controller = new AbortController();
@@ -485,6 +612,7 @@ function handleEvent(ev, ctx) {
       if (controller.signal.aborted || state.stopped || SHARED.resumeState.get(sid) !== state) return;
       if (isQuota && outcome === "failed") {
         auditLog(`resume_skip sid=${sid} reason=rotate_failed`);
+        clearTurnActive(sid);
         return;
       }
       auditLog(`resume_send sid=${sid} attempt=${state.count} kind=${isQuota ? "quota" : "transient"}`);
@@ -493,6 +621,7 @@ function handleEvent(ev, ctx) {
       auditLog(`resume_err sid=${sid} err=${err?.message || err}`);
     } finally {
       state.sending = false;
+      if (state.stopped) clearResumeSlot(sid);
     }
   };
   state.timer = setTimeout(resume, delay);
@@ -506,59 +635,144 @@ function dispatch(ev, ctx) {
   }
 }
 
+function cancelReqBody(req) {
+  try {
+    if (req?.body && !req.bodyUsed) {
+      void req.body.cancel?.().catch?.(() => {});
+    }
+  } catch {}
+}
+
+function applyRekeyToHeaders(headers, reqKey) {
+  if (!headers || !reqKey || !SHARED.rekeyedProjects.has(reqKey)) return;
+  const rawProj = readHeaderValue(headers, "x-opencode-project");
+  const origProj = SHARED.origProjectByKey.get(reqKey) || resolveOrigProj(rawProj);
+  if (!origProj) return;
+  if (!SHARED.origProjectByKey.has(reqKey)) {
+    boundedSet(SHARED.origProjectByKey, reqKey, origProj);
+  }
+  setHeaderValue(headers, "x-opencode-project", rekeyProject(origProj, reqKey));
+}
+
 export default {
   id: "opencode.warp.trigger",
   async setup(ctx) {
     installFetchWrapper();
+    pruneStaleResumeLocks();
+    const handlers = (SHARED.handlers ??= {});
+    handlers.retry = (event, activeCtx) => {
+      dispatch({ type: "session.status", data: { ...event, status: { type: "retry" }, error: event?.error ?? event } }, activeCtx);
+    };
+    handlers.modelRequest = async (input) => {
+      const headers = input?.headers;
+      const sessionKey = readExplicitSessionKey(headers);
+      const rawProj = readHeaderValue(headers, "x-opencode-project");
+      const origProj = resolveOrigProj(rawProj);
+      const key = sessionKey || resolveOrigKey(rawProj) || origProj;
+      if (key) {
+        const inFlight = SHARED.rotatePromises.get(`/rotate:${key}`) || SHARED.rotatePromises.get(`/failover:${key}`);
+        if (inFlight) await inFlight.catch(() => {});
+      }
+      if (origProj && key && SHARED.rekeyedProjects.has(key)) {
+        if (!SHARED.origProjectByKey.has(key)) {
+          boundedSet(SHARED.origProjectByKey, key, origProj);
+        }
+        const orig = SHARED.origProjectByKey.get(key) || origProj;
+        setHeaderValue(headers, "x-opencode-project", rekeyProject(orig, key));
+      }
+    };
+    handlers.httpRequest = async (input) => {
+      let req = input?.request;
+      if (!req || input?.response !== undefined) return;
+      const reqKey = resolveOrigKey(readSessionKey(req.headers));
+      if (reqKey) {
+        const inFlight = SHARED.rotatePromises.get(`/rotate:${reqKey}`) || SHARED.rotatePromises.get(`/failover:${reqKey}`);
+        if (inFlight) await inFlight.catch(() => {});
+      }
+      const proxy = buildProxyUrl(req.url, req.headers, undefined, { allowUnkeyed: true, resolvedKey: reqKey });
+      if (!proxy) return;
+      const canClone = typeof req.clone === "function" && !req.bodyUsed;
+      for (let attempt = 0; attempt <= HTTP_INPLACE_RETRIES; attempt++) {
+        const canRetry = attempt < HTTP_INPLACE_RETRIES && canClone && !req.signal?.aborted;
+        let attemptReq = req;
+        let backupReq = null;
+        if (canRetry) {
+          try {
+            backupReq = req.clone();
+          } catch {
+            backupReq = null;
+          }
+        }
+        applyRekeyToHeaders(attemptReq.headers, reqKey);
+        let headerTimer = null;
+        let headerTimedOut = false;
+        let onReqAbort = null;
+        const headerAC = new AbortController();
+        const fetchOpts = { proxy, timeout: false };
+        if (HTTP_HEADER_TIMEOUT_MS > 0 && !req.signal?.aborted) {
+          if (req.signal) {
+            onReqAbort = () => headerAC.abort(req.signal.reason);
+            req.signal.addEventListener("abort", onReqAbort, { once: true });
+          }
+          headerTimer = setTimeout(() => {
+            headerTimedOut = true;
+            headerAC.abort(new Error("response header timeout"));
+          }, HTTP_HEADER_TIMEOUT_MS);
+          headerTimer.unref?.();
+          fetchOpts.signal = headerAC.signal;
+        }
+        try {
+          const res = await ORIG_FETCH(attemptReq, fetchOpts);
+          if (headerTimer != null) clearTimeout(headerTimer);
+          const status = res?.status;
+          const retryQuota = status === 429;
+          const retryTransient = status === 502 || status === 503 || status === 504;
+          if ((retryQuota || retryTransient) && backupReq && !req.signal?.aborted) {
+            const ep = retryQuota ? "/rotate" : "/failover";
+            const reason = retryQuota ? "http:429" : `http:${status}`;
+            const outcome = await performControlAction(ep, reason, reqKey, req.signal, { force: attempt > 0 });
+            if (outcome === "rotated" || outcome === "debounced") {
+              try { await res.body?.cancel?.(); } catch {}
+              if (onReqAbort && req.signal) req.signal.removeEventListener("abort", onReqAbort);
+              req = backupReq;
+              continue;
+            }
+          }
+          cancelReqBody(backupReq);
+          input.response = res;
+          return;
+        } catch (err) {
+          if (headerTimer != null) clearTimeout(headerTimer);
+          if (onReqAbort && req.signal) req.signal.removeEventListener("abort", onReqAbort);
+          if (isProxyError(err)) invalidateProxyCache();
+          if (req.signal?.aborted || (!headerTimedOut && (err?.name === "AbortError" || err?.code === "ABORT_ERR"))) {
+            cancelReqBody(backupReq);
+            throw err;
+          }
+          if (backupReq && !req.signal?.aborted) {
+            const reason = headerTimedOut ? "http:timeout" : "http:err";
+            const outcome = await performControlAction("/failover", reason, reqKey, req.signal, { force: attempt > 0 });
+            if (outcome === "rotated" || outcome === "debounced") {
+              req = backupReq;
+              continue;
+            }
+          }
+          cancelReqBody(backupReq);
+          const msg = headerTimedOut ? `response header timeout (${HTTP_HEADER_TIMEOUT_MS}ms)` : (err?.message || err);
+          input.response = new Response(`502 Bad Gateway: ${msg}`, {
+            status: 502,
+            statusText: "Bad Gateway",
+          });
+          return;
+        }
+      }
+    };
     if (ctx?.session?.hook && !SHARED.hookedSessions.has(ctx.session)) {
       SHARED.hookedSessions.add(ctx.session);
       try {
-        await ctx.session.hook("retry", (event) => {
-          dispatch({ type: "session.status", data: { ...event, status: { type: "retry" }, error: event?.error ?? event } }, ctx);
-        });
-        await ctx.session.hook("model.request", async (input) => {
-          const headers = input?.headers;
-          const sessionKey = readExplicitSessionKey(headers);
-          const proj = readHeaderValue(headers, "x-opencode-project");
-          const key = sessionKey || proj;
-          if (key) {
-            const inFlight = SHARED.rotatePromises.get(`/rotate:${key}`) || SHARED.rotatePromises.get(`/failover:${key}`);
-            if (inFlight) await inFlight.catch(() => {});
-          }
-          if (proj && key && SHARED.rekeyedProjects.has(key)) {
-            if (!SHARED.origProjectByKey.has(key)) {
-              if (SHARED.origProjectByKey.size >= MAX_SESSIONS) {
-                const oldest = SHARED.origProjectByKey.keys().next().value;
-                if (oldest !== undefined) SHARED.origProjectByKey.delete(oldest);
-              }
-              SHARED.origProjectByKey.set(key, proj);
-            }
-            const orig = SHARED.origProjectByKey.get(key) || proj;
-            setHeaderValue(headers, "x-opencode-project", rekeyProject(orig, key));
-          }
-        });
-        await ctx.session.hook("http.request", async (input) => {
-          const req = input?.request;
-          if (!req || input?.response !== undefined) return;
-          const reqKey = readSessionKey(req.headers);
-          if (reqKey) {
-            const inFlight = SHARED.rotatePromises.get(`/rotate:${reqKey}`) || SHARED.rotatePromises.get(`/failover:${reqKey}`);
-            if (inFlight) await inFlight.catch(() => {});
-          }
-          const proxy = buildProxyUrl(req.url, req.headers);
-          if (!proxy) return;
-          try {
-            input.response = await ORIG_FETCH(req, { proxy, timeout: false });
-          } catch (err) {
-            if (req.signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
-              throw err;
-            }
-            input.response = new Response(`502 Bad Gateway: ${err?.message || err}`, {
-              status: 502,
-              statusText: "Bad Gateway",
-            });
-          }
-        });
+        await ctx.session.hook("retry", (event) => handlers.retry(event, ctx));
+        await ctx.session.hook("model.request", (input) => handlers.modelRequest(input));
+        await ctx.session.hook("http.request", (input) => handlers.httpRequest(input));
       } catch (err) {
         SHARED.hookedSessions.delete(ctx.session);
         throw err;
@@ -573,13 +787,25 @@ export default {
           if (!opts) return;
           const baseFetch = opts.fetch || ORIG_FETCH;
           if (typeof baseFetch !== "function" || baseFetch.__opencodeWarpWrapped) return;
-          const wrapped = function (reqInput, reqInit) {
+          const wrapped = async function (reqInput, reqInit) {
+            let proxy = "";
+            const reqKey = resolveOrigKey(readSessionKey(reqInit?.headers) || readSessionKey(reqInput?.headers));
+            if (reqKey) {
+              const inFlight = SHARED.rotatePromises.get(`/rotate:${reqKey}`) || SHARED.rotatePromises.get(`/failover:${reqKey}`);
+              if (inFlight) await inFlight.catch(() => {});
+              applyRekeyToHeaders(reqInit?.headers || reqInput?.headers, reqKey);
+            }
             if (reqInit?.proxy === undefined) {
               const rawUrl = reqInput instanceof URL ? reqInput.href : (typeof reqInput === "string" ? reqInput : reqInput?.url || "");
-              const proxy = buildProxyUrl(rawUrl, reqInit?.headers, reqInput?.headers);
+              proxy = buildProxyUrl(rawUrl, reqInit?.headers, reqInput?.headers, { allowUnkeyed: true, resolvedKey: reqKey });
               if (proxy) reqInit = { ...reqInit, proxy };
             }
-            return baseFetch.call(this, reqInput, reqInit);
+            try {
+              return await baseFetch.call(this, reqInput, reqInit);
+            } catch (err) {
+              if (proxy && isProxyError(err)) invalidateProxyCache();
+              throw err;
+            }
           };
           wrapped.__opencodeWarpWrapped = true;
           opts.fetch = wrapped;
@@ -589,12 +815,16 @@ export default {
         throw err;
       }
     }
+    if (!SHARED.setupLogged) {
+      SHARED.setupLogged = true;
+      auditLog(`setup_hooks session=${Boolean(ctx?.session?.hook)} aisdk=${Boolean(ctx?.aisdk?.hook)} fetch=${Boolean(SHARED.fetchWrapped)}`);
+    }
     if (IS_SERVICE_SERVER && !SHARED.startupRecovered && ctx?.session?.prompt) {
       SHARED.startupRecovered = true;
       try {
         const raw = fs.readFileSync(ACTIVE_TURNS_FILE, "utf8");
         const prev = JSON.parse(raw);
-        writeActiveTurns(new Map());
+        writeActiveTurns(SHARED.activeTurns ?? new Map());
         const now = Date.now();
         const staleSids = Object.entries(prev || {})
           .filter(([, ts]) => typeof ts === "number" && now - ts >= 0 && now - ts < ACTIVE_TURN_TTL_MS)
@@ -602,12 +832,14 @@ export default {
         if (staleSids.length > 0) {
           const t = setTimeout(async () => {
             for (const sid of staleSids) {
-              if (SHARED.resumeState.has(sid) || !claimResumeSlot(sid, Date.now())) continue;
+              if (SHARED.resumeState.has(sid) || !claimResumeSlot(sid, Date.now()).ok) continue;
               try {
                 auditLog(`crash_resume_send sid=${sid}`);
                 markTurnActive(sid);
                 await ctx.session.prompt({ sessionID: sid, text: "Continue where you left off.", resume: true });
               } catch (err) {
+                clearTurnActive(sid);
+                clearResumeSlot(sid);
                 auditLog(`crash_resume_err sid=${sid} err=${err?.message || err}`);
               }
             }

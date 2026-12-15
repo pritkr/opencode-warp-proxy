@@ -1233,3 +1233,206 @@ func TestMaintainOnceStaleSwapRemapsBindingsAndReplacedBy(t *testing.T) {
 		t.Fatalf("replacedBy[%d] = %v, want sSB", sOld.info.ID, repl)
 	}
 }
+
+func TestRecoverTransportUnboundKeyBindsCleanly(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 90, CreatedAt: time.Now(), EgressV6: "2a09:bac1:90::1"}, dialer: &fakeDialer{ep: "s1"}}
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.mu.Unlock()
+
+	info, debounced, err := p.RecoverTransport(context.Background(), "ses_unbound")
+	if err != nil {
+		t.Fatalf("RecoverTransport on unbound key failed: %v", err)
+	}
+	if debounced || info.ID != 90 {
+		t.Fatalf("got (id=%d, debounced=%v), want (90, false)", info.ID, debounced)
+	}
+}
+
+func TestPopStandbyPrefersDifferentV6Prefix32(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	prev := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:412c:a82::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "prev"}}
+	same32 := &sessionState{info: SessionInfo{ID: 2, EgressV6: "2a09:bac5:412d:1aaa::2", Colo: "DEL"}, dialer: &fakeDialer{ep: "same32"}}
+	diff32 := &sessionState{info: SessionInfo{ID: 3, EgressV6: "2a09:bac1:36e0:76d0::3", Colo: "DEL"}, dialer: &fakeDialer{ep: "diff32"}}
+
+	p.mu.Lock()
+	p.standby = []*sessionState{same32, diff32}
+	p.recordQuotaCooldownsLocked(prev, time.Now())
+	chosen := p.popStandbyLocked(prev)
+	p.mu.Unlock()
+
+	if chosen != diff32 {
+		t.Fatalf("chosen = %v, want diff32 (id=3)", chosen)
+	}
+}
+
+func TestQuarantineUpstreamImmediateMaxOnX509(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	p.quarantineUpstreamErr("socks5://1.2.3.4:1080", fmt.Errorf("x509: no valid chains built"))
+	p.mu.Lock()
+	fails := p.upstreamFails["socks5://1.2.3.4:1080"]
+	until := p.cooldowns["dead:socks5://1.2.3.4:1080"]
+	p.mu.Unlock()
+	if fails < 3 || time.Until(until) < 25*time.Minute {
+		t.Fatalf("fails=%d remaining=%v, want fails>=3 and >=25m quarantine", fails, time.Until(until))
+	}
+}
+
+func TestStaleSibling429DoesNotPoisonAutoReboundReplacement(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac1:99::1", colo: "DEL"},
+	}}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 101, EgressV6: "2a09:bac5:10::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "s1"}}
+	s2 := &sessionState{info: SessionInfo{ID: 102, EgressV6: "2a09:bac1:20::2", Colo: "DEL"}, dialer: &fakeDialer{ep: "s2"}}
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.standby = []*sessionState{s2}
+	p.setKeyedBindingLocked("ses_A", s1, time.Now())
+	p.setKeyedBindingLocked("ses_B", s1, time.Now())
+	p.mu.Unlock()
+
+	infoA, debA, err := p.RotateKey(context.Background(), "ses_A")
+	if err != nil || debA || infoA.ID != 102 {
+		t.Fatalf("ses_A rotate = (id=%d deb=%v err=%v), want (102, false, nil)", infoA.ID, debA, err)
+	}
+
+	// Delayed 429 from sibling ses_B whose old conn on s1 already closed must
+	// debounce onto s2 without rotating or cooling s2's fresh /64.
+	infoB, debB, err := p.RotateKey(context.Background(), "ses_B")
+	if err != nil || !debB || infoB.ID != 102 {
+		t.Fatalf("stale sibling ses_B rotate = (id=%d deb=%v err=%v), want (102, true, nil)", infoB.ID, debB, err)
+	}
+	if p.isV6CooledDown(s2.info.EgressV6) {
+		t.Fatalf("fresh replacement s2 %s was erroneously cooled by stale sibling 429", s2.info.EgressV6)
+	}
+
+	// Once autoRebound has been consumed by that single debounce, an immediate
+	// second 429 from ses_B (even on a fast-closing conn with !s2.hasKey) must rotate s2.
+	infoB2, debB2, err := p.RotateKey(context.Background(), "ses_B")
+	if err != nil || debB2 || infoB2.ID == 102 {
+		t.Fatalf("second immediate ses_B rotate = (id=%d deb=%v err=%v), want new slot", infoB2.ID, debB2, err)
+	}
+}
+
+func TestAcquireForFailsOverAcrossTwoBadSlots(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	d1 := &fakeDialer{ep: "s1"}
+	d1.failNext.Store(5)
+	d2 := &fakeDialer{ep: "s2"}
+	d2.failNext.Store(5)
+	s1 := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:1::1"}, dialer: d1}
+	s2 := &sessionState{info: SessionInfo{ID: 2, EgressV6: "2a09:bac5:2::2"}, dialer: d2}
+	s3 := &sessionState{info: SessionInfo{ID: 3, EgressV6: "2a09:bac1:3::3"}, dialer: &fakeDialer{ep: "s3"}}
+	p.mu.Lock()
+	p.active = []*sessionState{s1, s2, s3}
+	p.setKeyedBindingLocked("ses_fail2", s1, time.Now())
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dial, rel, err := p.AcquireFor(ctx, "ses_fail2")
+	if err != nil {
+		t.Fatalf("AcquireFor: %v", err)
+	}
+	defer rel()
+	conn, err := dial(ctx, "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("dial failed even though 3rd healthy active slot s3 was available: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestPopStandbyUsesLocalWhenNoUsableChained(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_NO_UPSTREAMS", "1")
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	prev := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:1::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "p"}}
+	sb := &sessionState{info: SessionInfo{ID: 2, EgressV6: "2a09:bac1:2::2", Colo: "DEL"}, dialer: &fakeDialer{ep: "sb"}}
+	now := time.Now()
+	p.mu.Lock()
+	for i := range 5 {
+		p.coolLocked(fmt.Sprintf("localv6:deadbeef0000000%d", i), 30*time.Minute, now)
+	}
+	p.standby = []*sessionState{sb}
+	got := p.popStandbyLocked(prev)
+	p.mu.Unlock()
+
+	if got != sb {
+		t.Fatalf("popStandbyLocked = %v, want local standby sb when no usable chained upstream exists", got)
+	}
+}
+
+func TestColdDialEscapesV6Prefix32(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac5:412d:1aaa::2", colo: "DEL"}, // same /32 as prev
+		{v6: "2a09:bac1:36e0:76d0::3", colo: "DEL"}, // different /32
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:412c:a82::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "s1"}}
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.setKeyedBindingLocked("ses_32", s1, time.Now())
+	p.mu.Unlock()
+
+	info, deb, err := p.RotateKey(context.Background(), "ses_32")
+	if err != nil || deb {
+		t.Fatalf("RotateKey = (deb=%v err=%v), want rotated", deb, err)
+	}
+	if v6Prefix32(info.EgressV6) == v6Prefix32(s1.info.EgressV6) {
+		t.Fatalf("cold-dial rotation stayed in same /32: got %s prev %s", info.EgressV6, s1.info.EgressV6)
+	}
+}
+
+func TestAcquireEvictsUnusableReconnectingSlotInsteadOf502(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_POOL_SIZE", "1")
+	ff := &fakeFactory{egs: []egressTriple{{v6: "2a09:bac1:77::1", colo: "DEL"}}}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	unhealthy := &unhealthyFakeDialer{}
+	sBad := &sessionState{info: SessionInfo{ID: 55, EgressV6: "2a09:bac5:55::1"}, dialer: unhealthy}
+	sBad.refs.Store(1) // simulate in-flight stream holding ref
+	p.mu.Lock()
+	p.active = []*sessionState{sBad}
+	p.mu.Unlock()
+
+	_, rel, err := p.AcquireFor(context.Background(), "ses_new")
+	if err != nil {
+		t.Fatalf("AcquireFor failed while active slot was unhealthy/reconnecting: %v", err)
+	}
+	rel()
+	if !sBad.draining.Load() {
+		t.Fatal("expected unhealthy active slot to be retired for draining")
+	}
+}
+
+func TestRedactProxyLabelOnMalformedURL(t *testing.T) {
+	secret := "s3cr3tPass"
+	badURL := "http://user:" + secret + "%zz@proxy.example:8080"
+	if _, _, err := parseUpstreamTCPDialer(badURL); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("parseUpstreamTCPDialer leaked secret or succeeded: %v", err)
+	}
+	if _, err := newHTTPUpstreamDialer(badURL); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("newHTTPUpstreamDialer leaked secret or succeeded: %v", err)
+	}
+}

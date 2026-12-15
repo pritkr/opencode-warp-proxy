@@ -45,3 +45,34 @@ func TestRemoveSocketIfUnchanged(t *testing.T) {
 	// A missing path is a silent no-op.
 	removeSocketIfUnchanged(path, newID)
 }
+
+func TestServerCloseDoesNotUnlinkReplacedSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ocw-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "c.sock")
+
+	oldSrv, err := NewServer(sockPath, Config{})
+	if err != nil {
+		t.Fatalf("NewServer old: %v", err)
+	}
+
+	// Simulate a successor daemon replacing the socket path.
+	if err := os.Remove(sockPath); err != nil {
+		t.Fatalf("remove old socket path: %v", err)
+	}
+	newSrv, err := NewServer(sockPath, Config{})
+	if err != nil {
+		t.Fatalf("NewServer new: %v", err)
+	}
+	t.Cleanup(func() { _ = newSrv.Close() })
+
+	if err := oldSrv.Close(); err != nil {
+		t.Fatalf("oldSrv.Close: %v", err)
+	}
+	if _, err := GetStatus(sockPath); err != nil {
+		t.Fatalf("successor daemon became unreachable after oldSrv.Close(): %v", err)
+	}
+}
