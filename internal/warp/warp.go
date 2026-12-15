@@ -234,12 +234,13 @@ type bindingEntry struct {
 
 // Pool holds a set of WARP sessions behind one stable dial surface.
 type rotateFlight struct {
-	done      chan struct{}
-	waiters   int
-	cancel    context.CancelFunc
-	debounced bool
-	info      SessionInfo
-	err       error
+	done          chan struct{}
+	waiters       int
+	cancel        context.CancelFunc
+	debounced     bool
+	quotaRecorded bool
+	info          SessionInfo
+	err           error
 }
 
 type Pool struct {
@@ -1497,6 +1498,50 @@ retry:
 		return chosen, nil
 	}
 	if len(p.active) >= p.maxActive {
+		if sb := p.popStandbyLocked(nil); sb != nil {
+			evictIdx := -1
+			for i, s := range p.active {
+				if !usable(s) && s.refs.Load() == 0 {
+					evictIdx = i
+					break
+				}
+			}
+			if evictIdx < 0 {
+				bestRefs := int64(1<<62 - 1)
+				for i, s := range p.active {
+					if !usable(s) {
+						if r := s.refs.Load(); r < bestRefs {
+							bestRefs = r
+							evictIdx = i
+						}
+					}
+				}
+			}
+			if evictIdx >= 0 {
+				evicted := p.active[evictIdx]
+				evicted.retire()
+				p.active[evictIdx] = sb
+				for k, b := range p.bindings {
+					if b.sess == evicted {
+						p.bindings[k] = bindingEntry{sess: sb, lastSeen: now, keyed: b.keyed}
+					}
+				}
+				p.replacedBy[evicted.info.ID] = sb
+				if key != "" {
+					p.setKeyedBindingLocked(key, sb, now)
+				}
+				sb.refs.Add(1)
+				sb.lastUsed.Store(now.UnixNano())
+				closeEvicted := evicted.refs.Load() == 0
+				p.triggerWake()
+				p.mu.Unlock()
+				if closeEvicted {
+					go p.closeSession(evicted)
+				}
+				return sb, nil
+			}
+			p.standby = append(p.standby, sb)
+		}
 		// Every active route is unavailable. Let maintenance reclaim its capacity.
 		p.mu.Unlock()
 		p.triggerWake()
@@ -1728,6 +1773,10 @@ func (p *Pool) AcquireFor(ctx context.Context, key string) (DialFunc, func(), er
 			if b, ok := p.bindings[key]; ok && b.sess == sess && p.isActiveLocked(alt) {
 				p.setKeyedBindingLocked(key, alt, time.Now())
 			}
+			if errors.Is(err, context.DeadlineExceeded) && p.bgEnabled && p.isActiveLocked(sess) && sess.validating.CompareAndSwap(false, true) {
+				sess.refs.Add(1)
+				go p.validateAfterWake(sess)
+			}
 			p.mu.Unlock()
 			recovered = append(recovered, alt)
 			return c, nil
@@ -1886,6 +1935,14 @@ func (p *Pool) rotateKey(ctx context.Context, key string, quotaHit bool) (Sessio
 						return info, true, nil
 					}
 					target = repl
+				} else if next := p.pickLeastLoadedLocked(); next != nil {
+					p.setBindingLocked(key, next, now)
+					info := next.info
+					info.Active = true
+					info.ActiveConns = next.refs.Load()
+					p.mu.Unlock()
+					closeStale()
+					return info, true, nil
 				}
 			} else {
 				// A late notification can refer to a still-open connection on a retired
@@ -2013,7 +2070,7 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 				close(f.done)
 				p.mu.Unlock()
 			}()
-			f.info, f.debounced, f.err = p.replaceSlot(work, prev, key, quotaHit)
+			f.info, f.debounced, f.err = p.replaceSlot(work, prev, key, quotaHit, f)
 		}()
 	}
 	f.waiters++
@@ -2029,6 +2086,14 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 		p.mu.Unlock()
 		return SessionInfo{}, false, ctx.Err()
 	case <-f.done:
+		if joined {
+			p.mu.Lock()
+			if quotaHit && prev != nil && !f.quotaRecorded {
+				f.quotaRecorded = true
+				p.recordQuotaCooldownsLocked(prev, time.Now())
+			}
+			p.mu.Unlock()
+		}
 		if f.err != nil {
 			return SessionInfo{}, false, f.err
 		}
@@ -2059,7 +2124,28 @@ func (p *Pool) rotateSlot(ctx context.Context, prev *sessionState, key string, q
 	}
 }
 
-func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool) (SessionInfo, bool, error) {
+func (p *Pool) recordQuotaCooldownsLocked(prev *sessionState, now time.Time) {
+	if prev == nil {
+		return
+	}
+	if prev.upstream != "" {
+		p.coolLocked("up:"+prev.upstream, 2*time.Minute, now)
+		if prev.info.Colo != "" {
+			p.recordColoQuotaHitLocked(prev.info.Colo, now)
+		}
+		if prev.epColo != "" && prev.epColo != prev.info.Colo {
+			p.recordColoQuotaHitLocked(prev.epColo, now)
+		}
+	}
+	if prev.info.Transport == "direct" {
+		p.coolLocked("direct", 2*time.Minute, now)
+	}
+	if prev.info.EgressV6 != "" {
+		p.coolLocked("v6:"+v6Prefix64(prev.info.EgressV6), 30*time.Minute, now)
+	}
+}
+
+func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, quotaHit bool, flight *rotateFlight) (SessionInfo, bool, error) {
 	if err := p.lockCreate(ctx); err != nil {
 		return SessionInfo{}, false, err
 	}
@@ -2074,6 +2160,12 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 	// generation while we wait. Never chase a stale error onto a new slot.
 	if prev != nil && !p.isActiveLocked(prev) {
 		defer p.mu.Unlock()
+		if quotaHit && (flight == nil || !flight.quotaRecorded) {
+			if flight != nil {
+				flight.quotaRecorded = true
+			}
+			p.recordQuotaCooldownsLocked(prev, time.Now())
+		}
 		repl := p.replacedBy[prev.info.ID]
 		for hops := 0; hops < 16 && repl != nil && !p.isActiveLocked(repl); hops++ {
 			repl = p.replacedBy[repl.info.ID]
@@ -2090,28 +2182,13 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 		return info, true, nil
 	}
 	now := time.Now()
-	if prev != nil && prev.upstream != "" {
-		ttl := 10 * time.Second
-		if quotaHit {
-			ttl = 2 * time.Minute
-		}
-		p.coolLocked("up:"+prev.upstream, ttl, now)
-	}
 	if quotaHit && prev != nil {
-		if prev.info.Transport == "direct" {
-			p.coolLocked("direct", 2*time.Minute, now)
+		if flight != nil {
+			flight.quotaRecorded = true
 		}
-		if prev.upstream != "" {
-			if prev.info.Colo != "" {
-				p.recordColoQuotaHitLocked(prev.info.Colo, now)
-			}
-			if prev.epColo != "" && prev.epColo != prev.info.Colo {
-				p.recordColoQuotaHitLocked(prev.epColo, now)
-			}
-		}
-		if prev.info.EgressV6 != "" {
-			p.coolLocked("v6:"+v6Prefix64(prev.info.EgressV6), 30*time.Minute, now)
-		}
+		p.recordQuotaCooldownsLocked(prev, now)
+	} else if prev != nil && prev.upstream != "" {
+		p.coolLocked("up:"+prev.upstream, 10*time.Second, now)
 	}
 	cand := p.popStandbyLocked(prev)
 	attempts := 2 * len(p.endpoints)
@@ -2219,7 +2296,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 						dest = alt
 					}
 				}
-				p.bindings[k] = bindingEntry{sess: dest, lastSeen: nowAfter}
+				p.bindings[k] = bindingEntry{sess: dest, lastSeen: nowAfter, keyed: b.keyed}
 			}
 		}
 		if len(p.replacedBy) > 256 {
@@ -2239,7 +2316,7 @@ func (p *Pool) replaceSlot(ctx context.Context, prev *sessionState, key string, 
 		if s != nil && s != cand {
 			for k, b := range p.bindings {
 				if b.sess == s {
-					p.bindings[k] = bindingEntry{sess: cand, lastSeen: nowAfter}
+					p.bindings[k] = bindingEntry{sess: cand, lastSeen: nowAfter, keyed: b.keyed}
 				}
 			}
 			p.replacedBy[s.info.ID] = cand

@@ -13,7 +13,13 @@ const rotations = [];
 process.env.OPENCODE_WARP_CONTROL = join(dir,"control.json");
 await Bun.write(process.env.OPENCODE_WARP_CONTROL, JSON.stringify({addr:"127.0.0.1:8118",token:"test"}));
 globalThis.fetch = async (url, init) => {
+ if (url instanceof Request && url.signal?.aborted) {
+   const e = new Error("aborted");
+   e.name = "AbortError";
+   throw e;
+ }
  if (String(url).endsWith("/rotate")) {
+   if (rotateFail) return new Response("boom", { status: 500 });
    rotations.push(JSON.parse(init.body).key);
    return Response.json({rotated:true});
  }
@@ -24,13 +30,15 @@ globalThis.fetch = async (url, init) => {
 const { default: plugin } = await import("./trigger.js");
 const timers = new Map();
 const prompts = [];
-let emit, retry, modelReq;
+let emit, retry, modelReq, httpReq;
+let rotateFail = false;
 await plugin.setup({
   session: {
     prompt: ({ sessionID }) => prompts.push(sessionID),
     hook: (name, handler) => {
       if (name === "retry") retry = handler;
       if (name === "model.request") modelReq = handler;
+      if (name === "http.request") httpReq = handler;
     },
   },
   event: {
@@ -161,4 +169,24 @@ test("budget stops after MAX_CONSECUTIVE_RESUMES and never sleeps on Retry-After
     }
     expect(prompts.filter(id => id === "budget_cap").length).toBe(8);
   } finally { Date.now = now; }
+});
+
+test("http.request rethrows AbortError and quota resume skips prompt when /rotate fails", async () => {
+  const prevFetch = globalThis.fetch;
+  try {
+    const ac = new AbortController();
+    ac.abort();
+    const input = { request: new Request("https://api.example.com/v1/chat", { headers: { "x-opencode-session-id": "ses_abort" }, signal: ac.signal }) };
+    await expect(httpReq(input)).rejects.toThrow("aborted");
+    expect(input.response).toBeUndefined();
+
+    rotateFail = true;
+    const before = prompts.length;
+    await event("rotate_fail_ses", "session.error", { message: "429 Too Many Requests" });
+    await flush();
+    expect(prompts.length).toBe(before);
+  } finally {
+    rotateFail = false;
+    globalThis.fetch = prevFetch;
+  }
 });

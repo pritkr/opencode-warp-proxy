@@ -381,6 +381,10 @@ function handleEvent(ev, ctx) {
       const outcome = await performControlAction(endpoint, type || "event", sid, controller.signal);
       auditLog(`${endpoint.slice(1)}_done sid=${sid} outcome=${outcome}`);
       if (controller.signal.aborted || state.stopped || SHARED.resumeState.get(sid) !== state) return;
+      if (isQuota && outcome === "failed") {
+        auditLog(`resume_skip sid=${sid} reason=rotate_failed`);
+        return;
+      }
       auditLog(`resume_send sid=${sid} attempt=${state.count} kind=${isQuota ? "quota" : "transient"}`);
       await ctx.session.prompt({ sessionID: sid, text: "Continue where you left off.", resume: true });
     } catch (err) {
@@ -435,6 +439,9 @@ export default {
           try {
             input.response = await ORIG_FETCH(req, { proxy, timeout: false });
           } catch (err) {
+            if (req.signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+              throw err;
+            }
             input.response = new Response(`502 Bad Gateway: ${err?.message || err}`, {
               status: 502,
               statusText: "Bad Gateway",

@@ -285,10 +285,17 @@ func (p *L4Proxy) getOrCreateClientConn(ctx context.Context) (*l4HTTP3Client, er
 	}
 	if p.client != nil {
 		client := p.client
+		if client.quicConn != nil && client.quicConn.Context().Err() != nil {
+			p.client = nil
+			p.connMu.Unlock()
+			closeL4HTTP3(client)
+		} else {
+			p.connMu.Unlock()
+			return client, nil
+		}
+	} else {
 		p.connMu.Unlock()
-		return client, nil
 	}
-	p.connMu.Unlock()
 
 	udpConn, err := listenUDPForEndpoint(p.endpoint)
 	if err != nil {

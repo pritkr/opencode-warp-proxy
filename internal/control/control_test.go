@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -250,5 +251,74 @@ func TestControlDoubleStartRejected(t *testing.T) {
 	// First server must still be answering after the rejected start.
 	if _, err := GetStatus(addr); err != nil {
 		t.Fatalf("GetStatus after rejected double-start failed: %v", err)
+	}
+}
+
+func TestControlRotateAcceptsEmptyKeyAndSeparatesFailoverBucket(t *testing.T) {
+	addr := newTestAddr(t, "buckets.sock")
+	var rotateCalls, failoverCalls atomic.Int32
+	srv, err := NewServer(addr, Config{
+		Cooldown: 500 * time.Millisecond,
+		OnRotateKey: func(_ context.Context, key string) (RotateResponse, error) {
+			rotateCalls.Add(1)
+			return RotateResponse{Rotated: true, SessionID: "1"}, nil
+		},
+		OnFailover: func(_ context.Context, key string) (RotateResponse, error) {
+			failoverCalls.Add(1)
+			return RotateResponse{Rotated: true, SessionID: "2"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	c, baseURL, token, err := newControlClient(addr)
+	if err != nil {
+		t.Fatalf("newControlClient failed: %v", err)
+	}
+	postControl := func(path, body string) (int, RotateResponse) {
+		req, err := http.NewRequest(http.MethodPost, baseURL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest(%s) failed: %v", path, err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out RotateResponse
+		if resp.StatusCode == http.StatusOK {
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				t.Fatalf("decode %s failed: %v", path, err)
+			}
+		}
+		return resp.StatusCode, out
+	}
+
+	// 1. POST /rotate with {"key":""} must succeed (200), not 400.
+	code, out := postControl("/rotate", `{"key":""}`)
+	if code != http.StatusOK || !out.Rotated {
+		t.Fatalf("POST /rotate {\"key\":\"\"} = (%d, %+v), want (200, Rotated=true)", code, out)
+	}
+	if rotateCalls.Load() != 1 {
+		t.Fatalf("rotateCalls = %d, want 1", rotateCalls.Load())
+	}
+
+	// 2. /failover followed immediately by /rotate on the same key must NOT debounce.
+	fCode, fOut := postControl("/failover", `{"key":"ses_split"}`)
+	if fCode != http.StatusOK || !fOut.Rotated || fOut.Debounced {
+		t.Fatalf("POST /failover = (%d, %+v), want (200, Rotated=true, Debounced=false)", fCode, fOut)
+	}
+	rCode, rOut := postControl("/rotate", `{"key":"ses_split"}`)
+	if rCode != http.StatusOK || !rOut.Rotated || rOut.Debounced {
+		t.Fatalf("POST /rotate after /failover = (%d, %+v), want (200, Rotated=true, Debounced=false)", rCode, rOut)
+	}
+	if failoverCalls.Load() != 1 || rotateCalls.Load() != 2 {
+		t.Fatalf("calls failover=%d rotate=%d, want 1/2", failoverCalls.Load(), rotateCalls.Load())
 	}
 }

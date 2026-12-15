@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-
+	"sync"
 	"syscall"
 	"time"
 
@@ -165,6 +165,7 @@ func cmdStart(args []string) int {
 	}
 	defer func() { _ = ctrl.Close() }()
 
+	restoreService := func() {}
 	if *withService {
 		sp, err := config.ServiceJSONPath()
 		if err != nil {
@@ -189,11 +190,15 @@ func cmdStart(args []string) int {
 		if _, err := installTriggerPlugin(); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: install trigger plugin: %v\n", err)
 		}
-		defer func() {
-			if err := restore(); err != nil {
-				fmt.Fprintf(os.Stderr, "restore service.json: %v\n", err)
-			}
-		}()
+		var restoreOnce sync.Once
+		restoreService = func() {
+			restoreOnce.Do(func() {
+				if err := restore(); err != nil {
+					fmt.Fprintf(os.Stderr, "restore service.json: %v\n", err)
+				}
+			})
+		}
+		defer restoreService()
 	}
 
 	sessions := pool.Status()
@@ -210,20 +215,21 @@ func cmdStart(args []string) int {
 		fmt.Printf("active session: %s\n", formatSessionLine(sessions[0]))
 	}
 
+	exitCode := 0
 	select {
 	case <-ctx.Done():
 	case err := <-serveErr:
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "proxy error: %v\n", err)
-
-			return 1
+			exitCode = 1
 		}
 	}
 
+	restoreService()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
 	_ = px.Shutdown(shutCtx)
-	return 0
+	return exitCode
 }
 
 func cmdStop(args []string) int {

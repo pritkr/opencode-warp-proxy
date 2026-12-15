@@ -289,20 +289,22 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	var reqBody rotateRequest
 	if r.Body != nil {
 		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
-		if err != nil || (len(bytes.TrimSpace(b)) > 0 && (json.Unmarshal(b, &reqBody) != nil || strings.TrimSpace(reqBody.Key) == "")) {
+		if err != nil || (len(bytes.TrimSpace(b)) > 0 && json.Unmarshal(b, &reqBody) != nil) {
 			http.Error(w, "invalid rotation request", http.StatusBadRequest)
 			return
 		}
+		reqBody.Key = strings.TrimSpace(reqBody.Key)
 	}
 	failover := r.URL.Path == "/failover"
 	if failover && (reqBody.Key == "" || s.cfg.OnFailover == nil) {
 		http.Error(w, "session failover unavailable", http.StatusBadRequest)
 		return
 	}
-	debounceKey := reqBody.Key
-	if debounceKey == "" {
-		debounceKey = "_global"
+	debounceTarget := reqBody.Key
+	if debounceTarget == "" {
+		debounceTarget = "_global"
 	}
+	debounceKey := r.URL.Path + ":" + debounceTarget
 
 	s.mu.Lock()
 	now := time.Now()

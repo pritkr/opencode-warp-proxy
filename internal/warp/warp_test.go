@@ -1030,3 +1030,120 @@ func TestHandleWakeFlushesIdleAndStandby(t *testing.T) {
 		t.Fatalf("unexpected close states: idle=%v standby=%v busy=%v", dIdle.closed.Load(), dStandby.closed.Load(), dBusy.closed.Load())
 	}
 }
+
+func TestAcquireSessionForSwapsStandbyWhenAllActiveUnusable(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	dBad := &fakeDialer{ep: "bad"}
+	dSB := &fakeDialer{ep: "sb"}
+	sBad := &sessionState{info: SessionInfo{ID: 30, EgressV6: "2a09:bac1:1::1"}, dialer: dBad}
+	sBad.retire()
+	sSB := &sessionState{info: SessionInfo{ID: 31, EgressV6: "2a09:bac1:2::1"}, dialer: dSB}
+
+	p.mu.Lock()
+	p.maxActive = 1
+	p.active = []*sessionState{sBad}
+	p.standby = []*sessionState{sSB}
+	p.mu.Unlock()
+
+	got, err := p.acquireSessionFor(context.Background(), "ses_swap")
+	if err != nil {
+		t.Fatalf("acquireSessionFor returned error %v, want standby swap", err)
+	}
+	if got != sSB {
+		t.Fatalf("got session %d, want standby %d", got.info.ID, sSB.info.ID)
+	}
+	got.release(p)
+
+	p.mu.Lock()
+	activeLen := len(p.active)
+	active0 := p.active[0]
+	p.mu.Unlock()
+	if activeLen != 1 || active0 != sSB {
+		t.Fatalf("active = len %d [0]=%v, want len 1 [0]=sSB", activeLen, active0)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !dBad.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !dBad.closed.Load() {
+		t.Fatalf("expected evicted unusable active dialer to be closed")
+	}
+}
+
+func TestReplaceSlotPreservesKeyedBinding(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 40, EgressV6: "2a09:bac1:10::1"}, dialer: &fakeDialer{ep: "e1"}}
+	s2 := &sessionState{info: SessionInfo{ID: 41, EgressV6: "2a09:bac1:20::1"}, dialer: &fakeDialer{ep: "e2"}}
+
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.standby = []*sessionState{s2}
+	p.setKeyedBindingLocked("ses_A", s1, time.Now())
+	p.setKeyedBindingLocked("ses_B", s1, time.Now())
+	p.mu.Unlock()
+
+	if _, _, err := p.RotateKey(context.Background(), "ses_A"); err != nil {
+		t.Fatalf("RotateKey failed: %v", err)
+	}
+	p.mu.Lock()
+	bB := p.bindings["ses_B"]
+	p.mu.Unlock()
+	if !bB.keyed || bB.sess != s2 {
+		t.Fatalf("ses_B binding = %+v, want keyed=true sess=s2", bB)
+	}
+}
+
+func TestCoalescedQuotaRotateRecordsCooldowns(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 50, EgressV6: "2a09:bac1:50::1"}, dialer: &fakeDialer{ep: "e1"}}
+	s2 := &sessionState{info: SessionInfo{ID: 51, EgressV6: "2a09:bac1:51::1"}, dialer: &fakeDialer{ep: "e2"}}
+
+	gate := make(chan struct{})
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.standby = []*sessionState{s2}
+	f := &rotateFlight{done: make(chan struct{}), cancel: func() {}}
+	p.inflightRotates[s1.info.ID] = f
+	p.mu.Unlock()
+
+	go func() {
+		<-gate
+		f.info, f.debounced, f.err = p.replaceSlot(context.Background(), s1, "ses_t", false, f)
+		p.mu.Lock()
+		delete(p.inflightRotates, s1.info.ID)
+		close(f.done)
+		p.mu.Unlock()
+	}()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		_, _, err := p.rotateSlot(context.Background(), s1, "ses_q", true)
+		doneCh <- err
+	}()
+	// Let the quota waiter join f before closing gate.
+	for i := 0; i < 50; i++ {
+		p.mu.Lock()
+		w := f.waiters
+		p.mu.Unlock()
+		if w > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(gate)
+	if err := <-doneCh; err != nil {
+		t.Fatalf("coalesced quota rotateSlot failed: %v", err)
+	}
+	if !p.isV6CooledDown(s1.info.EgressV6) {
+		t.Fatalf("expected coalesced quota rotate to record v6 cooldown for %s", s1.info.EgressV6)
+	}
+}
