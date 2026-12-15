@@ -278,7 +278,7 @@ The daemon automatically reloads `upstreams.txt`, pre-warms multi-colo standbys,
 
 ## Build From Source & Test
 
-Requires **Go 1.26+** (and **Bun** for plugin tests). Always set `GOFLAGS=-mod=mod` (uses vendored `./third_party/usque`).
+Requires **Go 1.27+** (and **Bun** for plugin tests). Always set `GOFLAGS=-mod=mod` (uses vendored `./third_party/usque`).
 
 ```sh
 git clone https://github.com/pritkr/opencode-warp-proxy.git

@@ -147,6 +147,7 @@ func ConnectTunnelWithDialer(ctx context.Context, tlsConfig *tls.Config, quicCon
 			}
 			return nil, nil, nil, nil, fmt.Errorf("failed to dial connect-ip over HTTP/2: %w", err)
 		}
+		ipConn.SetAllowAnyRoute(true)
 		return nil, nil, ipConn, rsp, nil
 	}
 
@@ -211,14 +212,28 @@ func connectTunnelHTTP3(ctx context.Context, tlsConfig *tls.Config, quicConfig *
 		DisableCompression: true,
 	}
 
+	req, err := connectip.NewRequest(ctx, template)
+	if err != nil {
+		_ = tr.Close()
+		_ = conn.CloseWithError(0, "connect-ip request failed")
+		_ = udpConn.Close()
+		return nil, nil, nil, nil, err
+	}
+	req.SetProtocol("cf-connect-ip")
+	req.SetIgnoreExtendedConnect(true)
+	for k, vals := range additionalHeaders {
+		req.Header()[k] = append([]string(nil), vals...)
+	}
+
 	hconn := tr.NewClientConn(conn)
-	ipConn, rsp, err := connectip.Dial(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true)
+	ipConn, rsp, err := connectip.NewClientConn(hconn).Dial(req)
 	if err != nil {
 		_ = tr.Close()
 		_ = conn.CloseWithError(0, "connect-ip dial failed")
 		_ = udpConn.Close()
 		return nil, nil, nil, nil, err
 	}
+	ipConn.SetAllowAnyRoute(true)
 
 	return udpConn, tr, ipConn, rsp, nil
 }

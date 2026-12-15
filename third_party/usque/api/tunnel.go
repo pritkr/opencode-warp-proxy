@@ -413,7 +413,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		go func() {
 			defer wg.Done()
 			for {
-				packet, err := ipConn.ReadPacketZeroCopy(true)
+				packet, err := ipConn.ReadPacketZeroCopy()
 				if pumpCtx.Err() != nil {
 					return
 				}

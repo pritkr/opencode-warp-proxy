@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`opencode-warp-proxy` is a static (`CGO_ENABLED=0`) Go 1.26+ Cloudflare WARP HTTP `CONNECT` proxy (`127.0.0.1:8118`) with zero-restart per-session IP rotation, chained upstream proxy curation, and an embedded OpenCode quota-trigger plugin (`plugin/trigger.js`).
+`opencode-warp-proxy` is a static (`CGO_ENABLED=0`) Go 1.27+ Cloudflare WARP HTTP `CONNECT` proxy (`127.0.0.1:8118`) with zero-restart per-session IP rotation, chained upstream proxy curation, and an embedded OpenCode quota-trigger plugin (`plugin/trigger.js`).
 
 ## Quick Commands
 
