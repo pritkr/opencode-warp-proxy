@@ -178,6 +178,13 @@ const AUDIT_LOG_FILE = path.join(
   "log",
   "opencode-warp-trigger.log"
 );
+const ACTIVE_TURNS_FILE = path.join(
+  process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"),
+  "opencode",
+  "warp-active-turns.json"
+);
+const IS_SERVICE_SERVER = process.argv.includes("--service");
+const ACTIVE_TURN_TTL_MS = 15 * 60 * 1000;
 const AUDIT_MAX_BYTES = 2 * 1024 * 1024;
 let auditDirReady = false;
 let auditWrites = 0;
@@ -250,6 +257,33 @@ function clearResumeSlot(sessionID) {
   } catch {} finally {
     try { fs.unlinkSync(mtxPath); } catch {}
   }
+}
+
+function writeActiveTurns(map) {
+  try {
+    fs.mkdirSync(path.dirname(ACTIVE_TURNS_FILE), { recursive: true });
+    const tmp = `${ACTIVE_TURNS_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(map)), { mode: 0o600 });
+    fs.renameSync(tmp, ACTIVE_TURNS_FILE);
+  } catch {}
+}
+
+function markTurnActive(sid) {
+  if (!IS_SERVICE_SERVER || !sid) return;
+  const turns = (SHARED.activeTurns ??= new Map());
+  turns.set(sid, Date.now());
+  if (turns.size > MAX_SESSIONS) {
+    const oldest = turns.keys().next().value;
+    if (oldest !== undefined) turns.delete(oldest);
+  }
+  writeActiveTurns(turns);
+}
+
+function clearTurnActive(sid) {
+  if (!IS_SERVICE_SERVER || !sid) return;
+  const turns = (SHARED.activeTurns ??= new Map());
+  if (!turns.delete(sid)) return;
+  writeActiveTurns(turns);
 }
 
 function defaultControlPath() {
@@ -387,6 +421,7 @@ function handleEvent(ev, ctx) {
     if (next && state && !state.stopped) {
       next.count = state.count;
     }
+    markTurnActive(sid);
     return;
   }
   if (executionID && state?.executionID && executionID !== state.executionID) return;
@@ -402,6 +437,7 @@ function handleEvent(ev, ctx) {
       }
       state.stopped = true;
     }
+    clearTurnActive(sid);
     return;
   }
 
@@ -427,6 +463,7 @@ function handleEvent(ev, ctx) {
   if (!ctx.session?.prompt || state.sending || state.timer != null) return;
   if (state.count >= MAX_CONSECUTIVE_RESUMES) {
     state.stopped = true;
+    clearTurnActive(sid);
     auditLog(`resume_stop sid=${sid} reason=budget`);
     void performControlAction(endpoint, type || "event", sid);
     return;
@@ -551,6 +588,33 @@ export default {
         hookedAisdk.delete(ctx.aisdk);
         throw err;
       }
+    }
+    if (IS_SERVICE_SERVER && !SHARED.startupRecovered && ctx?.session?.prompt) {
+      SHARED.startupRecovered = true;
+      try {
+        const raw = fs.readFileSync(ACTIVE_TURNS_FILE, "utf8");
+        const prev = JSON.parse(raw);
+        writeActiveTurns(new Map());
+        const now = Date.now();
+        const staleSids = Object.entries(prev || {})
+          .filter(([, ts]) => typeof ts === "number" && now - ts >= 0 && now - ts < ACTIVE_TURN_TTL_MS)
+          .map(([sid]) => sid);
+        if (staleSids.length > 0) {
+          const t = setTimeout(async () => {
+            for (const sid of staleSids) {
+              if (SHARED.resumeState.has(sid) || !claimResumeSlot(sid, Date.now())) continue;
+              try {
+                auditLog(`crash_resume_send sid=${sid}`);
+                markTurnActive(sid);
+                await ctx.session.prompt({ sessionID: sid, text: "Continue where you left off.", resume: true });
+              } catch (err) {
+                auditLog(`crash_resume_err sid=${sid} err=${err?.message || err}`);
+              }
+            }
+          }, 3000);
+          t.unref?.();
+        }
+      } catch {}
     }
     if (!ctx?.event?.subscribe) return;
     const gen = ++SHARED.gen;
