@@ -44,6 +44,7 @@ func TestStandbyCleanupAndWake(t *testing.T) {
 	p := newTestPool(ff, "192.0.2.1")
 	defer p.Close()
 	poolWithCurrent(t, p)
+	p.minActive = 1
 	p.standbyTarget = 0
 	sb, err := p.createSessionLocked(t.Context())
 	if err != nil {

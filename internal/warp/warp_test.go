@@ -1253,6 +1253,35 @@ func TestRecoverTransportUnboundKeyBindsCleanly(t *testing.T) {
 	}
 }
 
+func TestRecoverTransportRotatesFreshSessionWithActiveKeyConn(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 91, CreatedAt: time.Now(), EgressV6: "2a09:bac1:91::1"}, dialer: &fakeDialer{ep: "s1"}}
+	s2 := &sessionState{info: SessionInfo{ID: 92, CreatedAt: time.Now(), EgressV6: "2a09:bac1:92::1"}, dialer: &fakeDialer{ep: "s2"}}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	s1.conns = map[*trackedConn]struct{}{
+		{Conn: c1, sess: s1, key: "ses_fresh_timeout"}: {},
+	}
+
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.standby = []*sessionState{s2}
+	p.setKeyedBindingLocked("ses_fresh_timeout", s1, time.Now())
+	p.mu.Unlock()
+
+	info, debounced, err := p.RecoverTransport(context.Background(), "ses_fresh_timeout")
+	if err != nil {
+		t.Fatalf("RecoverTransport failed: %v", err)
+	}
+	if debounced || info.ID != 92 {
+		t.Fatalf("expected rotation off fresh s1 with active conn onto s2 (92), got id=%d debounced=%v", info.ID, debounced)
+	}
+}
+
 func TestPopStandbyPrefersDifferentV6Prefix32(t *testing.T) {
 	ff := &fakeFactory{}
 	p := newTestPool(ff, "192.0.2.1")
@@ -1434,5 +1463,316 @@ func TestRedactProxyLabelOnMalformedURL(t *testing.T) {
 	}
 	if _, err := newHTTPUpstreamDialer(badURL); err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("newHTTPUpstreamDialer leaked secret or succeeded: %v", err)
+	}
+}
+
+func TestRecoverTransportBootstrapsWhenActiveEmpty(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac1:88::1", colo: "DEL"},
+	}}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	// Simulate post-sleep/outage state where active and standby are both empty.
+	p.mu.Lock()
+	p.active = nil
+	p.standby = nil
+	p.mu.Unlock()
+
+	info, debounced, err := p.RecoverTransport(context.Background(), "ses_post_wake")
+	if err != nil {
+		t.Fatalf("RecoverTransport on empty pool failed: %v", err)
+	}
+	if debounced || info.EgressV6 != "2a09:bac1:88::1" {
+		t.Fatalf("got (v6=%q deb=%v), want (2a09:bac1:88::1, false)", info.EgressV6, debounced)
+	}
+	p.mu.Lock()
+	b, ok := p.bindings["ses_post_wake"]
+	p.mu.Unlock()
+	if !ok || b.sess == nil || b.sess.info.ID != info.ID {
+		t.Fatalf("expected ses_post_wake bound to fresh session %d, got %+v", info.ID, b)
+	}
+}
+
+func TestHandleWakeClearsStaleCooldowns(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	now := time.Now()
+	p.mu.Lock()
+	p.coolLocked("ep:192.0.2.1", 30*time.Minute, now)
+	p.coolLocked("dead:socks5://1.2.3.4:1080", 30*time.Minute, now)
+	p.upstreamFails = map[string]int{"socks5://1.2.3.4:1080": 3}
+	p.maintainFails = 5
+	p.mu.Unlock()
+
+	p.handleWake()
+
+	p.mu.Lock()
+	cooldowns := len(p.cooldowns)
+	upFails := len(p.upstreamFails)
+	mFails := p.maintainFails
+	p.mu.Unlock()
+	if cooldowns != 0 || upFails != 0 || mFails != 0 {
+		t.Fatalf("handleWake left stale state: cooldowns=%d upstreamFails=%d maintainFails=%d", cooldowns, upFails, mFails)
+	}
+}
+
+func TestPoolResetFlushesStaleSlotsAndCooldowns(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac1:99::9", colo: "DEL"},
+	}}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	oldActive := &sessionState{info: SessionInfo{ID: 10, EgressV6: "2a09:bac5:10::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "oldA"}}
+	oldStandby := &sessionState{info: SessionInfo{ID: 11, EgressV6: "2a09:bac5:11::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "oldS"}}
+	now := time.Now()
+	p.mu.Lock()
+	p.active = []*sessionState{oldActive}
+	p.standby = []*sessionState{oldStandby}
+	p.setKeyedBindingLocked("ses_stale", oldActive, now)
+	p.coolLocked("ep:192.0.2.1", 30*time.Minute, now)
+	p.maintainFails = 4
+	p.mu.Unlock()
+
+	info, err := p.Reset(context.Background())
+	if err != nil {
+		t.Fatalf("Pool.Reset: %v", err)
+	}
+	if info.ID == 10 || info.ID == 11 || info.EgressV6 != "2a09:bac1:99::9" {
+		t.Fatalf("Reset returned %+v, want fresh session with v6=2a09:bac1:99::9", info)
+	}
+	if !oldActive.draining.Load() || !oldStandby.draining.Load() {
+		t.Fatalf("expected old active & standby to be retired after Reset")
+	}
+	p.mu.Lock()
+	if len(p.cooldowns) != 0 || len(p.bindings) != 0 || p.maintainFails != 0 {
+		p.mu.Unlock()
+		t.Fatalf("Reset did not clear cooldowns/bindings/maintainFails")
+	}
+	p.mu.Unlock()
+}
+
+func TestMaintainOnceKeepsWarmLocalStandbyOnChainedFallback(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac1:88::1", colo: "SIN"},
+	}}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	active1 := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:1::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "192.0.2.1"}}
+	sbLocal := &sessionState{info: SessionInfo{ID: 2, EgressV6: "2a09:bac1:2::2", Colo: "DEL"}, dialer: &fakeDialer{ep: "192.0.2.1"}}
+	now := time.Now()
+	p.mu.Lock()
+	p.maxActive = 2
+	p.minActive = 1
+	p.standbyTarget = 1
+	p.active = []*sessionState{active1}
+	p.standby = []*sessionState{sbLocal}
+	for i := range 5 {
+		p.coolLocked(fmt.Sprintf("localv6:deadbeef0000000%d", i), 30*time.Minute, now)
+	}
+	// Configure an unusable chained endpoint that will fail dial so creation falls back or errors.
+	p.chainedEndpoints = []endpoint{{label: "warp+socks5://bad:1080", transport: "warp-over-proxy", upstream: "socks5://bad:1080", chained: true}}
+	p.mu.Unlock()
+
+	// Wrap factory so chained upstream fails while local succeeds.
+	origFactory := p.factory
+	p.factory = func(ctx context.Context, ep endpoint) (sessionDialer, error) {
+		if ep.upstream != "" {
+			return nil, fmt.Errorf("upstream failed")
+		}
+		return origFactory(ctx, ep)
+	}
+
+	p.maintainOnce()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.standby) != 1 || p.standby[0] != sbLocal || sbLocal.draining.Load() {
+		t.Fatalf("maintainOnce destroyed warm local standby on chained fallback: standby=%d sb=%v draining=%v", len(p.standby), p.standby, sbLocal.draining.Load())
+	}
+}
+
+func TestReplaceSlotSkipsSequentialRetryWhenLocalV6Saturated(t *testing.T) {
+	ff := &fakeFactory{egs: []egressTriple{
+		{v6: "2a09:bac5:412c:a83::1", colo: "DEL"},
+		{v6: "2a09:bac1:36e0:76d0::2", colo: "DEL"},
+	}}
+	p := newTestPool(ff, "192.0.2.1", "192.0.2.2")
+	defer func() { _ = p.Close() }()
+
+	s1 := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:412c:a82::99", Colo: "DEL"}, dialer: &fakeDialer{ep: "192.0.2.1"}}
+	now := time.Now()
+	p.mu.Lock()
+	p.active = []*sessionState{s1}
+	p.setKeyedBindingLocked("ses_sat", s1, now)
+	for i := range 20 {
+		p.coolLocked(fmt.Sprintf("v6:2a09:bac5:%04x:0001", i), 30*time.Minute, now)
+	}
+	// Mark first created IP as already cooled too so normal retry loop would discard it.
+	p.coolLocked("v6:"+v6Prefix64("2a09:bac5:412c:a83::1"), 30*time.Minute, now)
+	p.mu.Unlock()
+
+	info, deb, err := p.RotateKey(context.Background(), "ses_sat")
+	if err != nil || deb {
+		t.Fatalf("RotateKey = (deb=%v err=%v), want rotated", deb, err)
+	}
+	if len(ff.snapshot()) != 1 {
+		t.Fatalf("created %d sessions when local /64 pool saturated, want 1 (no sequential cold-dial churn)", len(ff.snapshot()))
+	}
+	if info.EgressV6 != "2a09:bac5:412c:a83::1" {
+		t.Fatalf("info.EgressV6 = %s, want first session accepted immediately", info.EgressV6)
+	}
+}
+
+func TestPickChainedSpreadCooldownAndExhaustedLocalPreference(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+
+	now := time.Now()
+	sPrev := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:7700:1::1", Colo: "MIA"}, upstream: "socks5://mia:1080"}
+	p.mu.Lock()
+	p.chainedEndpoints = []endpoint{
+		{label: "warp+mia(MIA)", transport: "warp-over-proxy", upstream: "socks5://mia:1080", chained: true, colo: "MIA"},
+		{label: "warp+sin(SIN)", transport: "warp-over-proxy", upstream: "socks5://sin:1080", chained: true, colo: "SIN"},
+	}
+	p.recordQuotaCooldownsLocked(sPrev, now)
+	if until := p.cooldowns["up:socks5://mia:1080"]; until.Sub(now) > 15*time.Second {
+		p.mu.Unlock()
+		t.Fatalf("up: cooldown too long (%v), want brief <=15s spread", until.Sub(now))
+	}
+	p.coolLocked("up:socks5://sin:1080", 10*time.Second, now.Add(time.Second))
+	// When local /64 pool is not yet heavily exhausted, all-cooled chained returns false so local gets a turn.
+	if _, ok := p.pickChainedEndpointLocked(now); ok {
+		p.mu.Unlock()
+		t.Fatal("pickChainedEndpointLocked returned ok before local exhaustion")
+	}
+	// Once >=6 local /64s are cooled, pickChainedEndpointLocked still prefers non-dead least-cooled chained upstream.
+	for i := range 6 {
+		p.coolLocked(fmt.Sprintf("localv6:2a09:bac5:4120:%04x", i), 30*time.Minute, now)
+	}
+	ep, ok := p.pickChainedEndpointLocked(now)
+	p.mu.Unlock()
+	if !ok || ep.upstream != "socks5://mia:1080" {
+		t.Fatalf("pickChainedEndpointLocked = (%+v, %v), want earliest-expiring socks5://mia:1080", ep, ok)
+	}
+	// If only 1 non-dead upstream remains while local /64 pool is saturated, still prefer it over burned local;
+	// yield back to local only when 0 non-dead upstreams remain.
+	p.mu.Lock()
+	p.coolLocked("dead:socks5://sin:1080", 10*time.Minute, now)
+	ep1, ok1 := p.pickChainedEndpointLocked(now)
+	p.mu.Unlock()
+	if !ok1 || ep1.upstream != "socks5://mia:1080" {
+		t.Fatalf("pickChainedEndpointLocked = (%+v, %v) with 1 non-dead upstream, want socks5://mia:1080", ep1, ok1)
+	}
+	p.mu.Lock()
+	p.coolLocked("dead:socks5://mia:1080", 10*time.Minute, now)
+	ep0, ok0 := p.pickChainedEndpointLocked(now)
+	p.mu.Unlock()
+	if ok0 {
+		t.Fatalf("pickChainedEndpointLocked = (%+v, true) with 0 non-dead upstreams, want false", ep0)
+	}
+	// Transient timeout quarantine stays brief (<=90s) vs fatal error (>=2m).
+	p.quarantineUpstreamErr("socks5://flaky:1080", context.DeadlineExceeded)
+	p.mu.Lock()
+	timeoutTTL := p.cooldowns["dead:socks5://flaky:1080"].Sub(time.Now())
+	p.mu.Unlock()
+	if timeoutTTL > 45*time.Second || timeoutTTL <= 0 {
+		t.Fatalf("first timeout quarantine TTL = %v, want ~30s", timeoutTTL)
+	}
+}
+
+func TestPopStandbyPromotesWarmLocalAndWakesAtMaxActive(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+	p.bgEnabled = true
+
+	prev := &sessionState{info: SessionInfo{ID: 1, EgressV6: "2a09:bac5:4120:1::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "p"}}
+	sbLocal := &sessionState{info: SessionInfo{ID: 2, EgressV6: "2a09:bac1:3680:1::2", Colo: "DEL"}, dialer: &fakeDialer{ep: "sb"}}
+	now := time.Now()
+	p.mu.Lock()
+	p.maxActive = 1
+	p.active = []*sessionState{prev}
+	p.standby = []*sessionState{sbLocal}
+	p.chainedEndpoints = []endpoint{{label: "warp+sin(SIN)", transport: "warp-over-proxy", upstream: "socks5://sin:1080", chained: true, colo: "SIN"}}
+	// Simulate 2 local /64 cooldowns; local DEL should still NOT cold-dial when warm standby exists.
+	p.coolLocked("localv6:2a09:bac5:4120:000a", 30*time.Minute, now)
+	p.coolLocked("localv6:2a09:bac5:4120:000b", 30*time.Minute, now)
+	p.setKeyedBindingLocked("ses_fast", prev, now)
+	// Drain wakeCh first.
+	select {
+	case <-p.wakeCh:
+	default:
+	}
+	p.mu.Unlock()
+
+	info, deb, err := p.RotateKey(context.Background(), "ses_fast")
+	if err != nil || deb || info.ID != 2 {
+		t.Fatalf("RotateKey = (id=%d deb=%v err=%v), want warm standby id=2", info.ID, deb, err)
+	}
+	if len(ff.snapshot()) != 0 {
+		t.Fatalf("expected 0 cold dials when warm local standby existed, got %d", len(ff.snapshot()))
+	}
+	select {
+	case <-p.wakeCh:
+	default:
+		t.Fatal("expected triggerWake() to fire even at len(active) == maxActive")
+	}
+}
+
+func TestReplaceSlotMicrosecondActiveRebindWhenStandbyEmpty(t *testing.T) {
+	ff := &fakeFactory{}
+	p := newTestPool(ff, "192.0.2.1")
+	defer func() { _ = p.Close() }()
+	p.bgEnabled = true
+
+	s1 := &sessionState{info: SessionInfo{ID: 10, EgressV6: "2a09:bac5:4120:1::1", Colo: "DEL"}, dialer: &fakeDialer{ep: "s1"}}
+	s2 := &sessionState{info: SessionInfo{ID: 11, EgressV6: "2a09:bac1:3680:1::2", Colo: "DEL"}, dialer: &fakeDialer{ep: "s2"}}
+	now := time.Now()
+	p.mu.Lock()
+	p.maxActive = 4
+	p.active = []*sessionState{s1, s2}
+	p.setKeyedBindingLocked("ses_rebind", s1, now)
+	select {
+	case <-p.wakeCh:
+	default:
+	}
+	p.mu.Unlock()
+
+	info, deb, err := p.RotateKey(context.Background(), "ses_rebind")
+	if err != nil || deb || info.ID != 11 {
+		t.Fatalf("RotateKey = (id=%d deb=%v err=%v), want microsecond rebind onto active slot id=11", info.ID, deb, err)
+	}
+	if len(ff.snapshot()) != 0 {
+		t.Fatalf("expected 0 synchronous cold dials during microsecond active-slot rebind, got %d", len(ff.snapshot()))
+	}
+	if !s1.draining.Load() {
+		t.Fatal("expected retired slot s1 to be marked draining")
+	}
+	select {
+	case <-p.wakeCh:
+	default:
+		t.Fatal("expected triggerWake() after microsecond active-slot rebind")
+	}
+}
+
+func TestAlwaysFatalChainedErrors(t *testing.T) {
+	for _, msg := range []string{
+		"x509: no valid chains built",
+		"tls: access denied",
+		"407 Proxy Authentication Required",
+		"403 Forbidden",
+	} {
+		if !isAlwaysFatalChainedErr(errors.New(msg)) {
+			t.Fatalf("isAlwaysFatalChainedErr(%q) = false, want true", msg)
+		}
+	}
+	if isAlwaysFatalChainedErr(errors.New("EOF")) {
+		t.Fatal("isAlwaysFatalChainedErr(EOF) = true, want false")
 	}
 }

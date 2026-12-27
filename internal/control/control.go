@@ -12,18 +12,17 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pritkr/opencode-warp-proxy/internal/config"
 )
 
 // DefaultCooldown is the minimum interval between accepted /rotate calls.
 const DefaultCooldown = 250 * time.Millisecond
 
 const (
-	appDirName    = "opencode-warp"
 	clientTimeout = 15 * time.Second
 	maxBodyBytes  = 1 << 20
 	shutdownDelay = 10 * time.Millisecond
@@ -115,6 +114,7 @@ type Config struct {
 	OnRotate    func(ctx context.Context) (RotateResponse, error)
 	OnFailover  func(ctx context.Context, key string) (RotateResponse, error)
 	OnRotateKey func(ctx context.Context, key string) (RotateResponse, error)
+	OnReset     func(ctx context.Context) (RotateResponse, error)
 	OnStop      func()
 	OnFailure   func(error)
 }
@@ -158,18 +158,10 @@ type lastRotateEntry struct {
 	errMsg string
 }
 
-// DefaultAddr returns the default platform-specific control endpoint path.
-// It must match config.ControlAddr(): /tmp/opencode-warp-<uid>.sock on Unix
-// (kept short for macOS sun_path), <AppDir>/control.json on Windows.
+// DefaultAddr returns the default platform-specific control endpoint path,
+// delegating to config.ControlAddr so both packages share one source of truth.
 func DefaultAddr() (string, error) {
-	if runtime.GOOS != "windows" {
-		return fmt.Sprintf("/tmp/opencode-warp-%d.sock", os.Getuid()), nil
-	}
-	cfgDir, err := os.UserConfigDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve user config dir: %w", err)
-	}
-	return filepath.Join(cfgDir, appDirName, defaultControlFilename), nil
+	return config.ControlAddr(), nil
 }
 
 // NewServer starts a local control HTTP server bound to addr.
@@ -212,6 +204,7 @@ func NewServer(addr string, cfg Config) (*Server, error) {
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/rotate", s.handleRotate)
 	mux.HandleFunc("/failover", s.handleRotate)
+	mux.HandleFunc("/reset", s.handleReset)
 	mux.HandleFunc("/stop", s.handleStop)
 
 	s.http = &http.Server{
@@ -321,6 +314,9 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	debounceKey := r.URL.Path + ":" + debounceTarget
 
+	// IPC-level coalescing/debounce intentionally stays on control.Server so
+	// callers without warp.Pool still get per-key storm protection and cached
+	// failure cooldowns; warp.Pool separately coalesces per-slot replacements.
 	s.mu.Lock()
 	now := time.Now()
 	if flight := s.inflightRotates[debounceKey]; flight != nil {
@@ -427,6 +423,43 @@ func (s *Server) handleRotate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if s.cfg.OnReset == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "pool reset unavailable"})
+		return
+	}
+	var (
+		resp RotateResponse
+		err  error
+	)
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("reset panic: %v", rec)
+			}
+		}()
+		resetCtx, resetCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+		defer resetCancel()
+		resp, err = s.cfg.OnReset(resetCtx)
+	}()
+	s.mu.Lock()
+	clear(s.lastRotateByKey)
+	if err == nil && resp.Rotated {
+		s.rotations++
+		s.lastRotate = time.Now()
+	}
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -477,6 +510,16 @@ func Rotate(addr string) (RotateResponse, error) {
 	return resp, nil
 }
 
+// Reset triggers POST /reset on the daemon at addr, flushing stale sessions
+// and cooldowns and establishing a fresh verified active tunnel.
+func Reset(addr string) (RotateResponse, error) {
+	var resp RotateResponse
+	if err := doJSON(http.MethodPost, addr, "/reset", &resp); err != nil {
+		return RotateResponse{}, err
+	}
+	return resp, nil
+}
+
 // Stop triggers POST /stop on the daemon at addr.
 func Stop(addr string) error {
 	var resp StopResponse
@@ -504,8 +547,8 @@ func doJSONContext(ctx context.Context, method, addr, path string, out any) erro
 	if method == http.MethodPost {
 		body = bytes.NewReader(nil)
 	}
-	if path == "/rotate" || path == "/failover" {
-		client.Timeout = 40 * time.Second
+	if path == "/rotate" || path == "/failover" || path == "/reset" {
+		client.Timeout = 50 * time.Second
 	}
 	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, body)
 	if err != nil {

@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -25,28 +24,6 @@ import (
 	"github.com/pritkr/opencode-warp-proxy/internal/warp"
 	"github.com/pritkr/opencode-warp-proxy/plugin"
 )
-
-type poolAdapter struct {
-	*warp.Pool
-}
-
-func (poolAdapter) HandlesDialRecovery() bool { return true }
-
-func (a poolAdapter) Acquire(ctx context.Context) (proxy.DialFunc, func(), error) {
-	df, rel, err := a.Pool.Acquire(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	return proxy.DialFunc(df), rel, nil
-}
-
-func (a poolAdapter) AcquireFor(ctx context.Context, key string) (proxy.DialFunc, func(), error) {
-	df, rel, err := a.Pool.AcquireFor(ctx, key)
-	if err != nil {
-		return nil, nil, err
-	}
-	return proxy.DialFunc(df), rel, nil
-}
 
 func main() {
 	os.Exit(runCLI(os.Args[1:]))
@@ -102,7 +79,7 @@ Usage:
   opencode-warp plugin <install|uninstall>
   opencode-warp check-upstreams [--prune] [--allow-same-colo] [--file <path>]
   opencode-warp doctor [--fix] [--json]
-  opencode-warp repair`)
+  opencode-warp repair [--json] [--no-prune] [--no-probe]`)
 }
 
 func defaultWarpPath() (string, error) {
@@ -135,31 +112,17 @@ func cmdStart(args []string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	ln, err := net.Listen("tcp", *addr)
+	rt, err := startDaemonRuntime(ctx, *addr, warpPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *addr, err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
-	defer ln.Close()
-	pool, err := warp.NewPool(ctx, warpPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "init warp pool: %v\n", err)
-		return 1
-	}
-	defer func() { _ = pool.Close() }()
-
-	listenAddr := normalizeProbeAddr(ln.Addr().String())
-
-	px := proxy.New(poolAdapter{pool}, listenAddr)
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- px.Serve(ln) }()
+	listenAddr := rt.listenAddr
 
 	// Only this goroutine publishes and restores the service file.
-	ctrl, err := newPoolControlServer(config.ControlAddr(), listenAddr, pool, os.Stdout, cancel)
+	ctrl, err := newPoolControlServer(config.ControlAddr(), listenAddr, rt.pool, os.Stdout, cancel)
 	if err != nil {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer shutCancel()
-		_ = px.Shutdown(shutCtx)
+		rt.shutdown(3 * time.Second)
 		fmt.Fprintf(os.Stderr, "control server: %v\n", err)
 		return 1
 	}
@@ -169,14 +132,12 @@ func cmdStart(args []string) int {
 	if *withService {
 		sp, err := config.ServiceJSONPath()
 		if err != nil {
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer shutCancel()
-			_ = px.Shutdown(shutCtx)
+			rt.shutdown(3 * time.Second)
 			fmt.Fprintf(os.Stderr, "service.json path: %v\n", err)
 			return 1
 		}
 		if ctx.Err() != nil {
-			_ = px.Shutdown(ctx)
+			rt.shutdown(3 * time.Second)
 			return 0
 		}
 		if _, err := installTriggerPlugin(); err != nil {
@@ -184,9 +145,7 @@ func cmdStart(args []string) int {
 		}
 		restore, err := config.InstallServiceProxy(sp, listenAddr)
 		if err != nil {
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer shutCancel()
-			_ = px.Shutdown(shutCtx)
+			rt.shutdown(3 * time.Second)
 			fmt.Fprintf(os.Stderr, "set service.json: %v\n", err)
 			return 1
 		}
@@ -201,7 +160,7 @@ func cmdStart(args []string) int {
 		defer restoreService()
 	}
 
-	sessions := pool.Status()
+	sessions := rt.pool.Status()
 	fmt.Printf("opencode-warp listening on %s (control: %s)\n", listenAddr, ctrl.Addr())
 	foundActive := false
 	for _, s := range sessions {
@@ -218,7 +177,7 @@ func cmdStart(args []string) int {
 	exitCode := 0
 	select {
 	case <-ctx.Done():
-	case err := <-serveErr:
+	case err := <-rt.serveErr:
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "proxy error: %v\n", err)
 			exitCode = 1
@@ -226,9 +185,7 @@ func cmdStart(args []string) int {
 	}
 
 	restoreService()
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutCancel()
-	_ = px.Shutdown(shutCtx)
+	rt.shutdown(5 * time.Second)
 	return exitCode
 }
 
@@ -387,34 +344,19 @@ func cmdRun(args []string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer cancel()
 
-	ln, err := net.Listen("tcp", *addr)
+	rt, err := startDaemonRuntime(ctx, *addr, warpPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *addr, err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
-	defer ln.Close()
-	pool, err := warp.NewPool(ctx, warpPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "init warp pool: %v\n", err)
-		return 1
-	}
-	defer func() { _ = pool.Close() }()
+	defer rt.shutdown(3 * time.Second)
 
-	listenAddr := normalizeProbeAddr(ln.Addr().String())
-
-	px := proxy.New(poolAdapter{pool}, listenAddr)
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- px.Serve(ln) }()
+	listenAddr := rt.listenAddr
 	go func() {
-		if err := <-serveErr; err != nil {
+		if err := <-rt.serveErr; err != nil {
 			cancel()
 			fmt.Fprintf(os.Stderr, "opencode-warp: proxy serve error: %v\n", err)
 		}
-	}()
-	defer func() {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer shutCancel()
-		_ = px.Shutdown(shutCtx)
 	}()
 
 	var extraEnv []string
@@ -432,7 +374,7 @@ func cmdRun(args []string) int {
 	} else {
 		defer func() { _ = os.RemoveAll(runDir) }()
 		runCtrlAddr := filepath.Join(runDir, "c"+ctrlExt)
-		if ctrl, cerr := newPoolControlServer(runCtrlAddr, listenAddr, pool, nil, func() { cancel() }); cerr != nil {
+		if ctrl, cerr := newPoolControlServer(runCtrlAddr, listenAddr, rt.pool, nil, func() { cancel() }); cerr != nil {
 			fmt.Fprintf(os.Stderr, "opencode-warp: control server: %v\n", cerr)
 			extraEnv = append(extraEnv, "OPENCODE_WARP_CONTROL="+filepath.Join(runDir, "disabled"+ctrlExt))
 		} else {
@@ -449,59 +391,6 @@ func cmdRun(args []string) int {
 		fmt.Fprintf(os.Stderr, "run opencode: %v\n", err)
 	}
 	return code
-}
-
-func newPoolControlServer(ctrlAddr, listenAddr string, pool *warp.Pool, out *os.File, onStop func()) (*control.Server, error) {
-	return control.NewServer(ctrlAddr, control.Config{
-		OnStatus: func() control.Status {
-			st := buildStatus(listenAddr, pool.Status())
-			metrics := pool.Metrics()
-			st.PendingDials = metrics.PendingDials
-			st.DialTimeouts = metrics.DialTimeouts
-			st.LastSuccessfulDial = metrics.LastSuccess
-			st.LastRefreshError = metrics.RefreshError
-			st.Connecting = metrics.Connecting
-			return st
-		},
-		OnFailover: func(ctx context.Context, key string) (control.RotateResponse, error) {
-			info, debounced, err := pool.RecoverTransport(ctx, key)
-			if err != nil {
-				return control.RotateResponse{}, err
-			}
-			return control.RotateResponse{Rotated: !debounced, Debounced: debounced, SessionID: strconv.FormatUint(info.ID, 10)}, nil
-		},
-		OnRotateKey: func(rctx context.Context, key string) (control.RotateResponse, error) {
-			info, debounced, err := pool.RotateKey(rctx, key)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%s [rotate key=%s] error: %v\n", time.Now().Format(time.RFC3339), key, err)
-				return control.RotateResponse{}, err
-			}
-			line := formatSessionLine(info)
-			if debounced {
-				return control.RotateResponse{
-					Rotated:   false,
-					Debounced: true,
-					SessionID: strconv.FormatUint(info.ID, 10),
-					Message:   line,
-				}, nil
-			}
-			if out != nil {
-				fmt.Fprintf(out, "%s [rotate key=%s] -> %s\n", time.Now().Format(time.RFC3339), key, line)
-			}
-			return control.RotateResponse{
-				Rotated:   true,
-				SessionID: strconv.FormatUint(info.ID, 10),
-				Message:   line,
-			}, nil
-		},
-		OnStop: onStop,
-		OnFailure: func(err error) {
-			fmt.Fprintf(os.Stderr, "control listener failed: %v\n", err)
-			if onStop != nil {
-				onStop()
-			}
-		},
-	})
 }
 
 func cmdService(args []string) int {
@@ -611,7 +500,7 @@ func uninstallTriggerPlugin() (string, error) {
 }
 
 func cmdRepair(args []string) int {
-	return cmdDoctor(append(append([]string(nil), args...), "--fix"))
+	return runDoctorOrRepair(args, true)
 }
 
 type doctorCheck struct {
@@ -622,295 +511,7 @@ type doctorCheck struct {
 }
 
 func cmdDoctor(args []string) int {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	fix := fs.Bool("fix", false, "repair fixable issues")
-	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-
-	var checks []doctorCheck
-	ctrlAddr := config.ControlAddr()
-	st, statusErr := control.GetStatus(ctrlAddr)
-	daemonUp := statusErr == nil
-
-	// 1. Daemon & control socket / control.json check.
-	if daemonUp {
-		state := "ok"
-		ready := 0
-		for _, s := range st.Sessions {
-			if s.Active {
-				ready++
-			}
-		}
-		if ready == 0 {
-			state = "warn"
-		}
-		checks = append(checks, doctorCheck{Name: "daemon", Status: state, Detail: fmt.Sprintf("running on %s (%d ready active, %d ready standby, %d unhealthy)", st.ProxyAddr, ready, st.ReadyStandby, st.Unhealthy)})
-	} else {
-		c := doctorCheck{Name: "daemon", Status: "ok", Detail: "not running"}
-		if info, err := os.Lstat(ctrlAddr); err == nil {
-			if runtime.GOOS != "windows" && info.Mode()&os.ModeSocket != 0 {
-				if conn, derr := net.DialTimeout("unix", ctrlAddr, 200*time.Millisecond); derr == nil {
-					_ = conn.Close()
-				} else {
-					c.Status = "warn"
-					c.Detail = fmt.Sprintf("stale control socket at %s", ctrlAddr)
-					if *fix {
-						if rerr := os.Remove(ctrlAddr); rerr == nil {
-							c.Status = "ok"
-							c.Fixed = true
-							c.Detail = fmt.Sprintf("removed stale control socket %s", ctrlAddr)
-						} else {
-							c.Status = "fail"
-							c.Detail = fmt.Sprintf("remove stale socket %s: %v", ctrlAddr, rerr)
-						}
-					}
-				}
-			} else if runtime.GOOS == "windows" && info.Mode().IsRegular() {
-				c.Status = "warn"
-				c.Detail = fmt.Sprintf("stale control file at %s", ctrlAddr)
-				if *fix {
-					if rerr := os.Remove(ctrlAddr); rerr == nil {
-						c.Status = "ok"
-						c.Fixed = true
-						c.Detail = fmt.Sprintf("removed stale control file %s", ctrlAddr)
-					} else {
-						c.Status = "fail"
-						c.Detail = fmt.Sprintf("remove stale control file %s: %v", ctrlAddr, rerr)
-					}
-				}
-			}
-		}
-		checks = append(checks, c)
-	}
-
-	// 2. OpenCode service.json check.
-	if sp, err := config.ServiceJSONPath(); err != nil {
-		checks = append(checks, doctorCheck{Name: "service.json", Status: "fail", Detail: err.Error()})
-	} else if env, rerr := config.ReadServiceProxy(sp); rerr != nil {
-		// Never overwrite malformed service.json on --fix.
-		checks = append(checks, doctorCheck{
-			Name:   "service.json",
-			Status: "fail",
-			Detail: fmt.Sprintf("malformed %s: %v", sp, rerr),
-		})
-	} else {
-		hasProxy := serviceHasProxy(env)
-		expectedURL := "http://" + st.ProxyAddr
-		effectiveKey := "OPENCODE_WARP_PROXY"
-		effectiveVal := env["OPENCODE_WARP_PROXY"]
-		mismatch := daemonUp && hasProxy && st.ProxyAddr != "" && effectiveVal != expectedURL
-		if !mismatch && daemonUp && hasProxy && st.ProxyAddr != "" && config.GlobalProxyEnabled() && env["HTTPS_PROXY"] != expectedURL {
-			effectiveKey = "HTTPS_PROXY"
-			effectiveVal = env["HTTPS_PROXY"]
-			mismatch = true
-		}
-		if !mismatch && daemonUp && !config.GlobalProxyEnabled() {
-			for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
-				if v := env[k]; v != "" && runner.IsLoopbackProxyValue(v) {
-					effectiveKey = k
-					effectiveVal = v
-					mismatch = true
-					break
-				}
-			}
-		}
-		switch {
-		case !daemonUp && hasProxy:
-			c := doctorCheck{
-				Name:   "service.json",
-				Status: "fail",
-				Detail: fmt.Sprintf("stranded proxy env in %s while daemon is stopped", sp),
-			}
-			if *fix {
-				if cerr := config.ClearServiceProxy(sp); cerr != nil {
-					c.Detail = fmt.Sprintf("clear %s: %v", sp, cerr)
-				} else {
-					c.Status = "ok"
-					c.Fixed = true
-					c.Detail = fmt.Sprintf("cleared stranded proxy env in %s", sp)
-				}
-			}
-			checks = append(checks, c)
-		case mismatch:
-			c := doctorCheck{
-				Name:   "service.json",
-				Status: "warn",
-				Detail: fmt.Sprintf("%s=%q mismatches daemon %s", effectiveKey, effectiveVal, st.ProxyAddr),
-			}
-			if *fix {
-				if serr := config.SetServiceProxy(sp, st.ProxyAddr); serr != nil {
-					c.Status = "fail"
-					c.Detail = fmt.Sprintf("update %s: %v", sp, serr)
-				} else {
-					c.Status = "ok"
-					c.Fixed = true
-					c.Detail = fmt.Sprintf("updated proxy env in %s to %s", sp, st.ProxyAddr)
-				}
-			}
-			checks = append(checks, c)
-		case hasProxy:
-			checks = append(checks, doctorCheck{Name: "service.json", Status: "ok", Detail: fmt.Sprintf("configured for %s", st.ProxyAddr)})
-		default:
-			checks = append(checks, doctorCheck{Name: "service.json", Status: "ok", Detail: "clean (no proxy env set)"})
-		}
-	}
-
-	// 3. Trigger plugin check.
-	if tp, err := triggerPluginPath(); err != nil {
-		checks = append(checks, doctorCheck{Name: "plugin", Status: "warn", Detail: err.Error()})
-	} else if got, rerr := os.ReadFile(tp); rerr != nil {
-		if os.IsNotExist(rerr) {
-			c := doctorCheck{Name: "plugin", Status: "warn", Detail: fmt.Sprintf("not installed at %s", tp)}
-			if *fix {
-				if _, ierr := installTriggerPlugin(); ierr != nil {
-					c.Status = "fail"
-					c.Detail = fmt.Sprintf("install plugin: %v", ierr)
-				} else {
-					c.Status = "ok"
-					c.Fixed = true
-					c.Detail = fmt.Sprintf("installed plugin at %s", tp)
-				}
-			}
-			checks = append(checks, c)
-		} else {
-			checks = append(checks, doctorCheck{Name: "plugin", Status: "warn", Detail: fmt.Sprintf("read %s: %v", tp, rerr)})
-		}
-	} else if !bytes.Equal(got, plugin.TriggerJS) {
-		c := doctorCheck{Name: "plugin", Status: "warn", Detail: fmt.Sprintf("stale plugin at %s", tp)}
-		if *fix {
-			if _, ierr := installTriggerPlugin(); ierr != nil {
-				c.Status = "fail"
-				c.Detail = fmt.Sprintf("update plugin: %v", ierr)
-			} else {
-				c.Status = "ok"
-				c.Fixed = true
-				c.Detail = fmt.Sprintf("updated plugin at %s", tp)
-			}
-		}
-		checks = append(checks, c)
-	} else {
-		checks = append(checks, doctorCheck{Name: "plugin", Status: "ok", Detail: fmt.Sprintf("up to date (%s)", tp)})
-	}
-
-	// 4. WARP profile check.
-	if wp, err := defaultWarpPath(); err != nil {
-		checks = append(checks, doctorCheck{Name: "warp.json", Status: "warn", Detail: err.Error()})
-	} else if info, serr := os.Stat(wp); serr != nil {
-		if os.IsNotExist(serr) {
-			checks = append(checks, doctorCheck{Name: "warp.json", Status: "ok", Detail: "not yet registered (auto-registers on start)"})
-		} else {
-			checks = append(checks, doctorCheck{Name: "warp.json", Status: "fail", Detail: serr.Error()})
-		}
-	} else if raw, rerr := os.ReadFile(wp); rerr != nil {
-		checks = append(checks, doctorCheck{Name: "warp.json", Status: "fail", Detail: rerr.Error()})
-	} else if !json.Valid(raw) {
-		checks = append(checks, doctorCheck{Name: "warp.json", Status: "fail", Detail: fmt.Sprintf("invalid JSON in %s", wp)})
-	} else if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		c := doctorCheck{Name: "warp.json", Status: "warn", Detail: fmt.Sprintf("permissions %04o on %s (want 0600)", info.Mode().Perm(), wp)}
-		if *fix {
-			if cerr := os.Chmod(wp, 0o600); cerr != nil {
-				c.Status = "fail"
-				c.Detail = fmt.Sprintf("chmod %s: %v", wp, cerr)
-			} else {
-				c.Status = "ok"
-				c.Fixed = true
-				c.Detail = fmt.Sprintf("tightened permissions to 0600 on %s", wp)
-			}
-		}
-		checks = append(checks, c)
-	} else {
-		checks = append(checks, doctorCheck{Name: "warp.json", Status: "ok", Detail: fmt.Sprintf("valid (%s)", wp)})
-	}
-
-	// 5. Upstreams file check.
-	if up, err := warp.UpstreamsFilePath(); err == nil {
-		entries := warp.LoadUpstreamFileOnly(up)
-		detail := fmt.Sprintf("%d entries in %s", len(entries), up)
-		if warp.UpstreamsDisabled() {
-			detail = fmt.Sprintf("disabled via OPENCODE_WARP_NO_UPSTREAMS=1 (%d entries in %s ignored)", len(entries), up)
-		}
-		checks = append(checks, doctorCheck{
-			Name:   "upstreams",
-			Status: "ok",
-			Detail: detail,
-		})
-	}
-
-	hasFail := false
-	for _, c := range checks {
-		if c.Status == "fail" {
-			hasFail = true
-			break
-		}
-	}
-	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"ok": !hasFail, "checks": checks})
-	} else {
-		for _, c := range checks {
-			tag := c.Status
-			if c.Fixed {
-				tag = "fixed"
-			}
-			fmt.Printf("[%s] %s: %s\n", tag, c.Name, c.Detail)
-		}
-	}
-	if hasFail {
-		return 1
-	}
-	return 0
-}
-
-func buildStatus(listenAddr string, sessions []warp.SessionInfo) control.Status {
-	st := control.Status{
-		Running:   true,
-		ProxyAddr: listenAddr,
-		Sessions:  make([]control.SessionSummary, 0, len(sessions)),
-	}
-	seen := make(map[string]struct{})
-	for _, s := range sessions {
-		if s.Active {
-			st.ReadyActive++
-		}
-		switch s.State {
-		case "standby":
-			st.ReadyStandby++
-		case "draining":
-			st.Draining++
-		case "unhealthy":
-			st.Unhealthy++
-		}
-		st.Reconnects += s.Reconnects
-		st.OldestDrainAge = max(st.OldestDrainAge, s.DrainAge)
-		st.Sessions = append(st.Sessions, control.SessionSummary{State: s.State,
-			ID:          s.ID,
-			Endpoint:    s.Endpoint,
-			Transport:   s.Transport,
-			EgressV4:    s.EgressV4,
-			EgressV6:    s.EgressV6,
-			Colo:        s.Colo,
-			ActiveConns: s.ActiveConns,
-			Active:      s.Active,
-		})
-		for _, ip := range []string{s.EgressV4, s.EgressV6} {
-			if ip != "" {
-				seen[ip] = struct{}{}
-			}
-		}
-		if s.Active {
-			st.SessionID = strconv.FormatUint(s.ID, 10)
-			if s.EgressV4 != "" {
-				st.EgressIP = s.EgressV4
-			} else {
-				st.EgressIP = s.EgressV6
-			}
-		}
-	}
-	st.DistinctEgress = len(seen)
-	return st
+	return runDoctorOrRepair(args, false)
 }
 
 func cmdCheckUpstreams(args []string) int {
@@ -1004,10 +605,6 @@ func checkStrandedServiceEnv() bool {
 	if err != nil {
 		return false
 	}
-	return serviceHasProxy(env)
-}
-
-func serviceHasProxy(env map[string]string) bool {
 	return config.HasWarpProxy(env)
 }
 

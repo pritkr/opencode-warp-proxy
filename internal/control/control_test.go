@@ -443,3 +443,37 @@ func TestForceRotateBypassesCooldownAndEmptyFailoverKeyAllowed(t *testing.T) {
 		t.Fatalf("calls rot=%d fail=%d, want 2/1", rotCalls.Load(), failCalls.Load())
 	}
 }
+
+func TestControlResetEndpoint(t *testing.T) {
+	addr := newTestAddr(t, "reset.sock")
+	var rotCalls, resetCalls atomic.Int32
+	srv, err := NewServer(addr, Config{
+		Cooldown: time.Minute,
+		OnRotateKey: func(_ context.Context, _ string) (RotateResponse, error) {
+			rotCalls.Add(1)
+			return RotateResponse{Rotated: true, SessionID: "1"}, nil
+		},
+		OnReset: func(_ context.Context) (RotateResponse, error) {
+			resetCalls.Add(1)
+			return RotateResponse{Rotated: true, SessionID: "2", Message: "id=2 ep=162.159.198.2:443"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if resp, err := Rotate(addr); err != nil || !resp.Rotated {
+		t.Fatalf("Rotate = (%+v, %v)", resp, err)
+	}
+	// Reset must invoke OnReset and clear cooldown state so immediate Rotate succeeds.
+	if resp, err := Reset(addr); err != nil || !resp.Rotated || resp.SessionID != "2" {
+		t.Fatalf("Reset = (%+v, %v), want rotated id=2", resp, err)
+	}
+	if resp, err := Rotate(addr); err != nil || !resp.Rotated || resp.Debounced {
+		t.Fatalf("Rotate immediately after Reset = (%+v, %v), want rotated (cooldown cleared)", resp, err)
+	}
+	if resetCalls.Load() != 1 || rotCalls.Load() != 2 {
+		t.Fatalf("calls reset=%d rot=%d, want 1/2", resetCalls.Load(), rotCalls.Load())
+	}
+}

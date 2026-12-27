@@ -471,3 +471,52 @@ func TestDialTargetForEnforcesWarpHostsOnKeyedRequest(t *testing.T) {
 		t.Fatalf("pool called %d times for non-allowlisted keyed host, want 0", got)
 	}
 }
+
+func TestDialTargetForBypassesDirectModelProvidersByDefault(t *testing.T) {
+	t.Setenv("OPENCODE_WARP_HOSTS", "")
+	t.Setenv("OPENCODE_WARP_BYPASS_HOSTS", "custom-direct.example")
+	fp := &fakePool{dialAddr: "127.0.0.1:1"}
+	srv := New(fp, "127.0.0.1:0")
+	srv.dialTimeout = 200 * time.Millisecond
+
+	directHosts := []string{
+		"generativelanguage.googleapis.com:443",
+		"aiplatform.googleapis.com:443",
+		"cloudcode-pa.googleapis.com:443",
+		"api.openai.com:443",
+		"chatgpt.com:443",
+		"api.anthropic.com:443",
+		"claude.ai:443",
+		"api.mistral.ai:443",
+		"api.groq.com:443",
+		"openrouter.ai:443",
+		"custom-direct.example:443",
+		"sub.custom-direct.example:443",
+	}
+	for _, target := range directHosts {
+		if !srv.shouldBypassTarget(target) {
+			t.Fatalf("shouldBypassTarget(%q) = false, want true", target)
+		}
+		_, _, _ = srv.dialTargetFor(context.Background(), target, "ses_keyed")
+	}
+	if got := fp.callCount(); got != 0 {
+		t.Fatalf("pool called %d times for bypassed model hosts, want 0", got)
+	}
+
+	if srv.shouldBypassTarget("opencode.ai:443") || srv.shouldBypassTarget("zen.opencode.ai:443") {
+		t.Fatal("opencode.ai must not be bypassed by default")
+	}
+	if srv.shouldBypassTarget("api.deepseek.com:443") {
+		t.Fatal("api.deepseek.com must not be bypassed by default")
+	}
+
+	// Explicit OPENCODE_WARP_BYPASS_HOSTS still overrides OPENCODE_WARP_HOSTS.
+	t.Setenv("OPENCODE_WARP_HOSTS", "opencode.ai,api.openai.com,custom-direct.example")
+	srvAllow := New(fp, "127.0.0.1:0")
+	if srvAllow.shouldBypassTarget("api.openai.com:443") {
+		t.Fatal("explicit OPENCODE_WARP_HOSTS should allow opting in api.openai.com")
+	}
+	if !srvAllow.shouldBypassTarget("custom-direct.example:443") {
+		t.Fatal("OPENCODE_WARP_BYPASS_HOSTS must override OPENCODE_WARP_HOSTS")
+	}
+}

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pritkr/opencode-warp-proxy/internal/config"
+	"github.com/pritkr/opencode-warp-proxy/internal/control"
 	"github.com/pritkr/opencode-warp-proxy/internal/warp"
 )
 
@@ -136,5 +139,67 @@ func TestDoctorChecksAndFix(t *testing.T) {
 	got, err := os.ReadFile(sp)
 	if err != nil || string(got) != malformed {
 		t.Fatalf("malformed service.json was modified: got=%q err=%v", string(got), err)
+	}
+}
+
+func TestRepairResetsLiveDaemonConfiguresServiceAndCleansLocks(t *testing.T) {
+	xdg := t.TempDir()
+	appDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_DATA_HOME", appDir)
+	t.Setenv("APPDATA", appDir)
+	t.Setenv("USERPROFILE", appDir)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OPENCODE_WARP_NO_UPSTREAMS", "1")
+
+	ctrlAddr := filepath.Join(t.TempDir(), "ctrl.json")
+	if runtime.GOOS != "windows" {
+		ctrlAddr = filepath.Join("/tmp", "ocw-repair-test-"+filepath.Base(t.TempDir())+".sock")
+		t.Cleanup(func() { _ = os.Remove(ctrlAddr) })
+	}
+	t.Setenv("OPENCODE_WARP_CONTROL", ctrlAddr)
+
+	var resetCalled atomic.Int32
+	srv, err := control.NewServer(ctrlAddr, control.Config{
+		OnStatus: func() control.Status {
+			return control.Status{
+				Running:   true,
+				ProxyAddr: "127.0.0.1:18118",
+				Sessions:  []control.SessionSummary{{ID: 9, Active: true, Endpoint: "162.159.198.2:443"}},
+			}
+		},
+		OnReset: func(_ context.Context) (control.RotateResponse, error) {
+			resetCalled.Add(1)
+			return control.RotateResponse{Rotated: true, SessionID: "9", Message: "id=9 ep=162.159.198.2:443 v6=2a09:bac1::1 colo=DEL"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("control.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Create a stale resume lockfile to verify repair removes it.
+	staleLock := filepath.Join(os.TempDir(), "opencode-warp-resume-testrepair.lock")
+	if err := os.WriteFile(staleLock, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(staleLock) })
+
+	if code := runCLI([]string{"repair", "--no-prune", "--no-probe"}); code != 0 {
+		t.Fatalf("repair code = %d, want 0", code)
+	}
+	if resetCalled.Load() != 1 {
+		t.Fatalf("OnReset calls = %d, want 1", resetCalled.Load())
+	}
+	if _, err := os.Stat(staleLock); !os.IsNotExist(err) {
+		t.Fatalf("stale lock %s still exists after repair", staleLock)
+	}
+	sp := filepath.Join(xdg, "opencode", "service.json")
+	env, err := config.ReadServiceProxy(sp)
+	if err != nil {
+		t.Fatalf("ReadServiceProxy: %v", err)
+	}
+	if env["OPENCODE_WARP_PROXY"] != "http://127.0.0.1:18118" {
+		t.Fatalf("OPENCODE_WARP_PROXY = %q, want http://127.0.0.1:18118", env["OPENCODE_WARP_PROXY"])
 	}
 }

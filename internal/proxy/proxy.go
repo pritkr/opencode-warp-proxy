@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pritkr/opencode-warp-proxy/internal/netpolicy"
 )
 
 // DefaultAddr is the loopback listen address used when none is configured.
@@ -28,11 +30,20 @@ const DefaultAddr = "127.0.0.1:8118"
 const (
 	defaultDialTimeout = 12 * time.Second
 	upstreamDrainGrace = 2 * time.Second
-	maxPendingDials    = 256
+	maxPendingDials    = 1024
 )
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // DialFunc dials host:port through a pooled session.
-type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+// Declared as a type alias so warp.Pool satisfies Pool and KeyedPool directly
+// without a glue adapter.
+type DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // Pool is the minimal surface Server needs from warp.Pool.
 type Pool interface {
@@ -51,11 +62,18 @@ type FailoverPool interface {
 	FailoverKey(ctx context.Context, key string)
 }
 
+// DialRecoveryOwner is an optional extension of Pool signaling that the pool
+// itself already owns dial failover and retry, disabling proxy-level retries.
+type DialRecoveryOwner interface {
+	HandlesDialRecovery() bool
+}
+
 // Server serves HTTP proxy requests.
 type Server struct {
 	pool        Pool
 	addr        string
 	warpHosts   []string
+	bypassHosts []string
 	dialTimeout time.Duration
 	dialSlots   chan struct{}
 	baseCtx     context.Context
@@ -76,14 +94,15 @@ func New(pool Pool, addr string) *Server {
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
-		pool:       pool,
-		warpHosts:  parseWarpHosts(os.Getenv("OPENCODE_WARP_HOSTS")),
-		dialSlots:  make(chan struct{}, maxPendingDials),
-		addr:       addr,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		conns:      map[net.Conn]struct{}{},
-		ups:        map[net.Conn]struct{}{},
+		pool:        pool,
+		warpHosts:   netpolicy.ParseWarpHosts(os.Getenv("OPENCODE_WARP_HOSTS")),
+		bypassHosts: netpolicy.ParseHostList(os.Getenv("OPENCODE_WARP_BYPASS_HOSTS")),
+		dialSlots:   make(chan struct{}, maxPendingDials),
+		addr:        addr,
+		baseCtx:     baseCtx,
+		baseCancel:  baseCancel,
+		conns:       map[net.Conn]struct{}{},
+		ups:         map[net.Conn]struct{}{},
 	}
 }
 
@@ -142,6 +161,9 @@ func (s *Server) Serve(ln net.Listener) error {
 			return err
 		}
 		tempDelay = 0
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
 		// Register before the goroutine starts so Shutdown can never miss
 		// the conn or observe wg.Add after Wait has begun.
 		s.mu.Lock()
@@ -299,7 +321,9 @@ func (s *Server) handlePlain(client net.Conn, req *http.Request) {
 	if err := req.Write(up); err != nil {
 		return
 	}
-	_, _ = io.Copy(client, up)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(client, up, *bufPtr)
+	copyBufPool.Put(bufPtr)
 }
 
 func (s *Server) dialTarget(ctx context.Context, target string) (net.Conn, func(), error) {
@@ -322,18 +346,7 @@ func (s *Server) requestContext(reqCtx context.Context) (context.Context, contex
 }
 
 func isLocalTargetDNSError(err error, target string) bool {
-	if err == nil {
-		return false
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-		host, _, splitErr := net.SplitHostPort(target)
-		if splitErr != nil {
-			host = target
-		}
-		return host == "" || strings.EqualFold(dnsErr.Name, host)
-	}
-	return false
+	return netpolicy.IsLocalTargetDNSError(err, target)
 }
 
 func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Conn, func(), error) {
@@ -341,7 +354,7 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 	if timeout <= 0 {
 		timeout = defaultDialTimeout
 	}
-	if bypass(target) || !s.shouldWarpTarget(target) {
+	if bypass(target) || s.shouldBypassTarget(target) || !s.shouldWarpTarget(target) {
 		d := net.Dialer{Timeout: timeout}
 		conn, err := d.DialContext(ctx, "tcp", target)
 		return conn, nil, err
@@ -386,62 +399,30 @@ func (s *Server) dialTargetFor(ctx context.Context, target, key string) (net.Con
 	}
 }
 
-func parseWarpHosts(raw string) []string {
-	var hosts []string
-	for _, part := range strings.Split(raw, ",") {
-		h := strings.TrimSpace(part)
-		if h == "" {
-			continue
-		}
-		if h == "*" {
-			return nil
-		}
-		if strings.Contains(h, "://") {
-			if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
-				h = u.Hostname()
-			}
-		} else if host, _, err := net.SplitHostPort(h); err == nil {
-			h = host
-		}
-		h = strings.Trim(strings.ToLower(h), "[]")
-		if i := strings.IndexByte(h, '%'); i >= 0 {
-			h = h[:i]
-		}
-		h = strings.TrimRight(h, ".")
-		h = strings.TrimPrefix(h, "*.")
-		h = strings.TrimLeft(h, ".")
-		if h == "*" {
-			return nil
-		}
-		if h != "" {
-			hosts = append(hosts, h)
-		}
+func (s *Server) shouldBypassTarget(target string) bool {
+	host := netpolicy.NormalizeTargetHost(target)
+	if host == "" {
+		return false
 	}
-	return hosts
+	if len(s.bypassHosts) > 0 && netpolicy.HostMatchesAny(host, s.bypassHosts) {
+		return true
+	}
+	// When an explicit OPENCODE_WARP_HOSTS allowlist is set, it governs routing.
+	if len(s.warpHosts) > 0 {
+		return false
+	}
+	return netpolicy.HostMatchesAny(host, netpolicy.DefaultBypassHosts)
 }
 
 func (s *Server) shouldWarpTarget(target string) bool {
 	if len(s.warpHosts) == 0 {
 		return true
 	}
-	host, _, err := net.SplitHostPort(target)
-	if err != nil {
-		host = target
-	}
-	host = strings.Trim(strings.ToLower(host), "[]")
-	if i := strings.IndexByte(host, '%'); i >= 0 {
-		host = host[:i]
-	}
-	host = strings.TrimRight(host, ".")
+	host := netpolicy.NormalizeTargetHost(target)
 	if host == "" {
 		return false
 	}
-	for _, allowed := range s.warpHosts {
-		if host == allowed || strings.HasSuffix(host, "."+allowed) {
-			return true
-		}
-	}
-	return false
+	return netpolicy.HostMatchesAny(host, s.warpHosts)
 }
 
 func closeDial(conn net.Conn, release func()) {
@@ -455,7 +436,7 @@ func closeDial(conn net.Conn, release func()) {
 
 func (s *Server) dialPooled(ctx context.Context, target, key string) (net.Conn, func(), error) {
 	fp, canRetry := s.pool.(FailoverPool)
-	if owner, ok := s.pool.(interface{ HandlesDialRecovery() bool }); ok && owner.HandlesDialRecovery() {
+	if owner, ok := s.pool.(DialRecoveryOwner); ok && owner.HandlesDialRecovery() {
 		canRetry = false
 	}
 	for {
@@ -506,33 +487,8 @@ func proxyAuthUser(hdr string) string {
 	return user
 }
 
-// bypass reports whether authority (host or host:port) must be dialed
-// direct. Decided from the literal authority string only — no DNS lookup:
-// localhost names, and literal loopback/private/link-local/ULA/CGNAT IPs.
 func bypass(authority string) bool {
-	host := authority
-	if h, _, err := net.SplitHostPort(authority); err == nil {
-		host = h
-	}
-	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	host = strings.Trim(host, "[]")
-	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
-		host = host[:zoneIdx]
-	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-		return true // CGNAT 100.64.0.0/10
-	}
-	return false
+	return netpolicy.IsBypassAuthority(authority)
 }
 
 func withDefaultPort(authority, port string) string {
@@ -582,7 +538,9 @@ func (b *bufferedConn) CloseWrite() error {
 func relay(client, upstream net.Conn) {
 	done := make(chan error, 2)
 	copyTo := func(dst, src net.Conn, response bool) {
-		_, err := io.Copy(dst, src)
+		bufPtr := copyBufPool.Get().(*[]byte)
+		_, err := io.CopyBuffer(dst, src, *bufPtr)
+		copyBufPool.Put(bufPtr)
 		if err == nil {
 			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 				err = cw.CloseWrite()

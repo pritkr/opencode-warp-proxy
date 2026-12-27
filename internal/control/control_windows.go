@@ -15,8 +15,6 @@ import (
 	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
 )
 
-const defaultControlFilename = "control.json"
-
 func listenControl(addr string) (net.Listener, string, func(), error) {
 	if err := os.MkdirAll(filepath.Dir(addr), 0o700); err != nil {
 		return nil, "", nil, fmt.Errorf("create control dir: %w", err)

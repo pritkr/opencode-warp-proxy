@@ -252,8 +252,23 @@ opencode-warp service <on|off> [--addr 127.0.0.1:8118]    # toggle service.json 
 opencode-warp plugin <install|uninstall>                  # install/remove embedded OpenCode trigger plugin
 opencode-warp check-upstreams [--prune] [--file <path>]   # probe & curate multi-colo upstream proxies
 opencode-warp doctor [--fix] [--json]                     # diagnose & auto-repair installation
-opencode-warp repair                                      # clean stranded service.json proxy entries after crash
+opencode-warp repair [--json] [--no-prune] [--no-probe]   # one-command post-sleep / clean-slate healer
 ```
+
+### Waking Up After a Long Time / 502 Recovery (`opencode-warp repair`)
+
+If your machine was asleep/off for hours or upstream colos went stale, run one command:
+
+```sh
+opencode-warp repair
+```
+
+It automatically:
+1. Starts the installed OS service (`LaunchAgent` / `systemd --user` / Windows Scheduled Task) if stopped.
+2. Prunes dead proxies from `upstreams.txt` (falling back cleanly to local WARP if none survive).
+3. Flushes all stale pre-sleep WARP tunnels, bindings, and cooldowns (`POST /reset`) and dials a fresh verified WARP session immediately.
+4. Ensures scoped `OPENCODE_WARP_PROXY` in `service.json`, up-to-date `opencode-warp-trigger.js` plugin, `0600` perms on `warp.json`, and cleans stale `opencode-warp-resume-*.lock` files.
+5. Verifies real end-to-end WARP traffic (`https://www.cloudflare.com/cdn-cgi/trace` → `warp=on`) before exiting `0`.
 
 ### Runtime Paths
 

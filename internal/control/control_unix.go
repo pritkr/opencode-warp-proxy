@@ -14,8 +14,6 @@ import (
 	"time"
 )
 
-const defaultControlFilename = "control.sock"
-
 // socketFileID identifies a bound Unix socket file so cleanup can avoid
 // removing a successor daemon's socket that replaced ours.
 type socketFileID struct {

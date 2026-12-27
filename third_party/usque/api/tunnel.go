@@ -313,7 +313,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		}
 		log.Printf("Establishing MASQUE connection to %s", cfg.Endpoint)
 		generation, stopGeneration, established := attemptContext(ctx, cfg.EstablishTimeout)
-		udpConn, tr, ipConn, rsp, err := ConnectTunnelWithDialer(
+		closeConn, ipConn, rsp, err := ConnectTunnelWithDialer(
 			generation,
 			cfg.TLSConfig,
 			internal.DefaultQuicConfig(cfg.KeepalivePeriod, cfg.InitialPacketSize),
@@ -334,11 +334,8 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			if ipConn != nil {
 				_ = ipConn.Close()
 			}
-			if tr != nil {
-				_ = tr.Close()
-			}
-			if udpConn != nil {
-				_ = udpConn.Close()
+			if closeConn != nil {
+				closeConn()
 			}
 			if ctx.Err() != nil {
 				return
@@ -458,11 +455,8 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		}
 
 		wg.Wait()
-		if tr != nil {
-			_ = tr.Close()
-		}
-		if udpConn != nil {
-			_ = udpConn.Close()
+		if closeConn != nil {
+			closeConn()
 		}
 		if ctx.Err() != nil || errors.Is(err, errDeviceClosed) {
 			return

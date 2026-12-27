@@ -10,10 +10,7 @@ import (
 	"sync"
 
 	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
-	"github.com/pritkr/opencode-warp-proxy/internal/runner"
 )
-
-const defaultNoProxy = "localhost,127.0.0.1,::1"
 
 var (
 	serviceMu sync.RWMutex
@@ -44,7 +41,7 @@ func HasWarpProxy(env map[string]string) bool {
 		return true
 	}
 	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
-		if runner.IsLoopbackProxyValue(env[k]) {
+		if IsLoopbackProxyValue(env[k]) {
 			return true
 		}
 	}
@@ -103,7 +100,7 @@ func InstallServiceProxy(path, proxyAddr string) (func() error, error) {
 		}
 		if key != "NO_PROXY" && key != "no_proxy" {
 			var s string
-			if json.Unmarshal(raw, &s) == nil && runner.IsLoopbackProxyValue(s) {
+			if json.Unmarshal(raw, &s) == nil && IsLoopbackProxyValue(s) {
 				// Never resurrect stale loopback proxy env vars on restore.
 				continue
 			}
@@ -126,7 +123,7 @@ func InstallServiceProxy(path, proxyAddr string) (func() error, error) {
 				}
 			}
 		}
-		rawNoProxy, err := marshalJSONRaw(runner.MergeNoProxy(defaultNoProxy, existingNoProxy...))
+		rawNoProxy, err := marshalJSONRaw(MergeNoProxy(NoProxyList, existingNoProxy...))
 		if err != nil {
 			return nil, err
 		}
@@ -141,7 +138,7 @@ func InstallServiceProxy(path, proxyAddr string) (func() error, error) {
 		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 			if raw, ok := env[k]; ok {
 				var s string
-				if json.Unmarshal(raw, &s) == nil && runner.IsLoopbackProxyValue(s) {
+				if json.Unmarshal(raw, &s) == nil && IsLoopbackProxyValue(s) {
 					delete(env, k)
 				}
 			}
@@ -251,7 +248,7 @@ func ClearServiceProxy(path string) error {
 			continue
 		}
 		var s string
-		if json.Unmarshal(raw, &s) == nil && runner.IsLoopbackProxyValue(s) {
+		if json.Unmarshal(raw, &s) == nil && IsLoopbackProxyValue(s) {
 			delete(env, key)
 			changed = true
 		}
@@ -310,17 +307,6 @@ func ReadServiceProxy(path string) (map[string]string, error) {
 		out[key] = val
 	}
 	return out, nil
-}
-
-func normalizeProxyURL(proxyAddr string) (string, error) {
-	addr := strings.TrimSpace(proxyAddr)
-	if addr == "" {
-		return "", errors.New("config: proxy address must not be empty")
-	}
-	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
-		return addr, nil
-	}
-	return "http://" + addr, nil
 }
 
 func readServiceObject(path string) (map[string]json.RawMessage, os.FileMode, bool, error) {

@@ -5,15 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/pritkr/opencode-warp-proxy/internal/config"
 )
 
 // NoProxyList is the default bypass list injected into child processes.
-const NoProxyList = "localhost,127.0.0.1,::1"
+const NoProxyList = config.NoProxyList
 
 var strippedEnvKeys = map[string]struct{}{
 	"ALL_PROXY": {},
@@ -31,74 +31,14 @@ func RunOpenCodeWithEnv(ctx context.Context, proxyAddr string, extraEnv, args []
 	return runProcessWithEnv(ctx, "opencode", proxyAddr, extraEnv, args, os.Stdin, os.Stdout, os.Stderr)
 }
 
-// MergeNoProxy combines default bypass entries with any existing NO_PROXY values
-// (trimming whitespace and deduplicating case-insensitively). A literal "*" is
-// preserved verbatim.
+// MergeNoProxy delegates to config.MergeNoProxy so proxy-env rules live in one module.
 func MergeNoProxy(defaults string, existing ...string) string {
-	seen := make(map[string]struct{})
-	var merged []string
-	add := func(raw string) bool {
-		for _, part := range strings.Split(raw, ",") {
-			item := strings.TrimSpace(part)
-			if item == "" {
-				continue
-			}
-			if item == "*" {
-				return true
-			}
-			key := strings.ToLower(item)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			merged = append(merged, item)
-		}
-		return false
-	}
-	if add(defaults) {
-		return "*"
-	}
-	for _, e := range existing {
-		if add(e) {
-			return "*"
-		}
-	}
-	return strings.Join(merged, ",")
+	return config.MergeNoProxy(defaults, existing...)
 }
 
-// IsLoopbackProxyValue reports whether raw is a proxy URL or host:port
-// pointing at a local loopback/unspecified address (127.0.0.0/8, ::1, ::,
-// localhost, or *.localhost). Non-loopback corporate proxies return false.
+// IsLoopbackProxyValue delegates to config.IsLoopbackProxyValue so proxy-env rules live in one module.
 func IsLoopbackProxyValue(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return false
-	}
-	if !strings.Contains(s, "://") {
-		if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil {
-			return ip.IsLoopback() || ip.IsUnspecified()
-		}
-		if h, _, err := net.SplitHostPort(s); err == nil {
-			s = "http://" + net.JoinHostPort(strings.Trim(h, "[]"), "80")
-		} else {
-			s = "http://" + s
-		}
-	}
-	u, err := url.Parse(s)
-	if err != nil {
-		return false
-	}
-	host := strings.TrimRight(strings.ToLower(strings.Trim(u.Hostname(), "[]")), ".")
-	if host == "" {
-		return false
-	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback() || ip.IsUnspecified()
-	}
-	return false
+	return config.IsLoopbackProxyValue(raw)
 }
 
 // BuildEnv returns a copy of base with OPENCODE_WARP_PROXY set for proxyAddr
@@ -142,7 +82,7 @@ func BuildEnv(base []string, proxyAddr string) []string {
 		out = append(out, entry)
 	}
 
-	proxyURL := normalizeProxyURL(proxyAddr)
+	proxyURL := config.NormalizeProxyURL(proxyAddr)
 	if proxyURL != "" {
 		out = append(out, "OPENCODE_WARP_PROXY="+proxyURL)
 		if global {
@@ -158,17 +98,6 @@ func BuildEnv(base []string, proxyAddr string) []string {
 		}
 	}
 	return out
-}
-
-func normalizeProxyURL(proxyAddr string) string {
-	addr := strings.TrimSpace(proxyAddr)
-	if addr == "" {
-		return ""
-	}
-	if strings.Contains(addr, "://") {
-		return addr
-	}
-	return "http://" + addr
 }
 
 func runProcess(

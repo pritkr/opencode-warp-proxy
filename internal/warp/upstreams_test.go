@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/pritkr/opencode-warp-proxy/internal/config"
 )
 
 func TestLoadAndPruneUpstreamList(t *testing.T) {
@@ -296,5 +298,95 @@ func TestCooldownPolicy64AndRareColo(t *testing.T) {
 	}
 	if !after {
 		t.Fatal("colo:SIN should cool at 100 quota hits within 24h")
+	}
+}
+
+func TestUpstreamsFilePathUsesConfigAppDir(t *testing.T) {
+	appDir, err := config.AppDir()
+	if err != nil {
+		t.Fatalf("config.AppDir: %v", err)
+	}
+	got, err := UpstreamsFilePath()
+	if err != nil {
+		t.Fatalf("UpstreamsFilePath: %v", err)
+	}
+	want := filepath.Join(appDir, "upstreams.txt")
+	if got != want {
+		t.Fatalf("UpstreamsFilePath() = %q, want %q", got, want)
+	}
+}
+
+func TestFilterUpstreamsOffline(t *testing.T) {
+	type probeResult struct {
+		v4, v6, colo, loc string
+		delay             time.Duration
+		stage2            bool
+	}
+	cases := map[string]probeResult{
+		"127.0.0.1:1001": {v4: "198.51.100.10", colo: "SIN", loc: "SG", delay: 5 * time.Millisecond, stage2: true},
+		"127.0.0.1:1002": {v4: "198.51.100.20", colo: "SIN", loc: "SG", delay: 30 * time.Millisecond, stage2: true}, // same /24 as :1001, slower -> deduped
+		"127.0.0.1:1003": {v4: "198.51.101.10", colo: "FRA", loc: "DE", delay: 5 * time.Millisecond, stage2: true},
+		"127.0.0.1:1004": {v4: "10.0.0.1", colo: "NRT", loc: "JP", stage2: true},                                   // private IP -> rejected
+		"127.0.0.1:1005": {v4: "100.64.1.2", colo: "NRT", loc: "JP", stage2: true},                                 // CGNAT -> rejected
+		"127.0.0.1:1006": {v4: "198.51.102.10", colo: "DEL", loc: "IN", stage2: true},                              // same as LocalColo -> rejected
+		"127.0.0.1:1007": {v4: "198.51.103.10", colo: "HKG", loc: "HK", stage2: true},                              // restricted colo/loc -> rejected
+		"127.0.0.1:1008": {v4: "198.51.104.10", colo: "AMS", loc: "RU", stage2: true},                              // restricted loc -> rejected
+		"127.0.0.1:1009": {v4: "198.51.105.10", colo: "LAX", loc: "US", stage2: false},                             // fails stage 2 -> rejected
+		"127.0.0.1:1010": {v4: "198.51.106.10", colo: "LHR", loc: "GB", delay: 80 * time.Millisecond, stage2: true}, // > MaxRTT -> rejected
+	}
+	// Map each fake proxy addr by intercepting the target dial via Stage1/Stage2 hooks.
+	// parseUpstreamTCPDialer wraps the host:port inside the SOCKS5 dialer, so we test
+	// sequentially with a single-element call per case plus a combined dedup call.
+	var gotAll []FilteredUpstream
+	for addr, pr := range cases {
+		raw := "socks5://" + addr
+		res := FilterUpstreams(context.Background(), []string{raw}, FilterOptions{
+			LocalColo: "DEL",
+			MaxRTT:    50 * time.Millisecond,
+			Probe: func(ctx context.Context, _ func(ctx context.Context, network, addr string) (net.Conn, error)) (string, string, string, string) {
+				if pr.delay > 0 {
+					time.Sleep(pr.delay)
+				}
+				return pr.v4, pr.v6, pr.colo, pr.loc
+			},
+			Stage2Probe: func(ctx context.Context, _ func(ctx context.Context, network, addr string) (net.Conn, error), masqueTarget string) bool {
+				if masqueTarget != "162.159.198.1:443" {
+					t.Errorf("unexpected masqueTarget %q", masqueTarget)
+				}
+				return pr.stage2
+			},
+		})
+		gotAll = append(gotAll, res...)
+	}
+	// :1001, :1002, :1003 pass individually (dedup is across a single FilterUpstreams call).
+	if len(gotAll) != 3 {
+		t.Fatalf("individual filter got %d entries (%+v), want 3", len(gotAll), gotAll)
+	}
+
+	// Same-colo allowed when AllowSameColo=true and Stage2 skipped when only Probe is set.
+	sameColo := FilterUpstreams(context.Background(), []string{"socks5://127.0.0.1:1006"}, FilterOptions{
+		LocalColo:     "DEL",
+		AllowSameColo: true,
+		Probe: func(ctx context.Context, _ func(ctx context.Context, network, addr string) (net.Conn, error)) (string, string, string, string) {
+			return "198.51.102.10", "", "DEL", "IN"
+		},
+	})
+	if len(sameColo) != 1 || sameColo[0].Colo != "DEL" {
+		t.Fatalf("AllowSameColo got %+v, want 1 DEL entry", sameColo)
+	}
+
+	// Combined call deduplicates identical (colo, /24).
+	deduped := FilterUpstreams(context.Background(), []string{"socks5://127.0.0.1:1001", "socks5://127.0.0.1:1002"}, FilterOptions{
+		LocalColo: "DEL",
+		MaxRTT:    100 * time.Millisecond,
+		Probe: func(ctx context.Context, _ func(ctx context.Context, network, addr string) (net.Conn, error)) (string, string, string, string) {
+			return "198.51.100.10", "", "SIN", "SG"
+		},
+		Stage2Probe: func(ctx context.Context, _ func(ctx context.Context, network, addr string) (net.Conn, error), _ string) bool {
+			return true
+		},
+	})
+	if len(deduped) != 1 {
+		t.Fatalf("deduped got %d entries (%+v), want 1", len(deduped), deduped)
 	}
 }

@@ -21,13 +21,15 @@ import (
 
 	"github.com/Diniboy1123/usque/api"
 	"github.com/pritkr/opencode-warp-proxy/internal/atomicfile"
+	"github.com/pritkr/opencode-warp-proxy/internal/config"
+	"github.com/pritkr/opencode-warp-proxy/internal/netpolicy"
 	"golang.org/x/net/proxy"
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 const (
 	defaultUpstreamFile = "upstreams.txt"
-	defaultMaxRTT       = 2500 * time.Millisecond
+	defaultMaxRTT       = 1500 * time.Millisecond
 )
 
 // FilterOptions configures multi-stage proxy curation.
@@ -37,6 +39,12 @@ type FilterOptions struct {
 	MaxRTT        time.Duration
 	TLSConfig     *tls.Config
 	MasqueTarget  string // defaults to "162.159.198.1:443"
+	// Probe optionally replaces the Stage 1 Cloudflare trace probe for offline
+	// testing. When non-nil and Stage2Probe is nil, Stage 2 is treated as passed
+	// so FilterUpstreams never makes live network calls.
+	Probe func(ctx context.Context, dialTCP func(ctx context.Context, network, addr string) (net.Conn, error)) (v4, v6, colo, loc string)
+	// Stage2Probe optionally replaces the Stage 2 MASQUE H2 reachability check.
+	Stage2Probe func(ctx context.Context, dialTCP func(ctx context.Context, network, addr string) (net.Conn, error), masqueTarget string) bool
 }
 
 // FilteredUpstream describes a verified, curated upstream proxy.
@@ -50,11 +58,11 @@ type FilteredUpstream struct {
 
 // UpstreamsFilePath returns the default path for curated upstream proxies.
 func UpstreamsFilePath() (string, error) {
-	dir, err := os.UserConfigDir()
+	dir, err := config.AppDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "opencode-warp", defaultUpstreamFile), nil
+	return filepath.Join(dir, defaultUpstreamFile), nil
 }
 
 // UpstreamsDisabled reports whether OPENCODE_WARP_NO_UPSTREAMS=1 is set:
@@ -260,7 +268,7 @@ func FilterUpstreams(ctx context.Context, rawURLs []string, opts FilterOptions) 
 		maxRTT = defaultMaxRTT
 	}
 	localColo := opts.LocalColo
-	if localColo == "" && !opts.AllowSameColo {
+	if localColo == "" && !opts.AllowSameColo && opts.Probe == nil {
 		pctx, pcancel := context.WithTimeout(ctx, 4*time.Second)
 		_, _, localColo, _ = probeTraceTCP(pctx, func(dctx context.Context, network, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(dctx, network, addr)
@@ -328,7 +336,12 @@ func checkOneUpstream(ctx context.Context, raw string, maxRTT time.Duration, loc
 	// Stage 1: Fast HTTPS trace + colo + RTT (uses :443 so port-443-only CONNECT proxies pass).
 	c1, cancel1 := context.WithTimeout(ctx, 4*time.Second)
 	start := time.Now()
-	v4, v6, colo, loc := probeTraceTCP(c1, dialTCP)
+	var v4, v6, colo, loc string
+	if opts.Probe != nil {
+		v4, v6, colo, loc = opts.Probe(c1, dialTCP)
+	} else {
+		v4, v6, colo, loc = probeTraceTCP(c1, dialTCP)
+	}
 	rtt := time.Since(start)
 	cancel1()
 
@@ -336,7 +349,7 @@ func checkOneUpstream(ctx context.Context, raw string, maxRTT time.Duration, loc
 	if egress == "" {
 		egress = v6
 	}
-	if !isPublicIP(egress) || colo == "" || rtt > maxRTT {
+	if !netpolicy.IsPublicIP(egress) || colo == "" || rtt > maxRTT {
 		return FilteredUpstream{}, false
 	}
 	if !opts.AllowSameColo && localColo != "" && strings.EqualFold(colo, localColo) {
@@ -346,29 +359,60 @@ func checkOneUpstream(ctx context.Context, raw string, maxRTT time.Duration, loc
 		return FilteredUpstream{}, false
 	}
 
-	// Stage 2: MASQUE endpoint TCP+TLS+ALPN(h2) reachability.
-	c2, cancel2 := context.WithTimeout(ctx, 4*time.Second)
-	conn, err := dialTCP(c2, "tcp", masqueTarget)
-	if err != nil {
+	// Stage 2: MASQUE endpoint TCP+TLS+ALPN(h2)+HTTP/2 SETTINGS reachability.
+	if opts.Stage2Probe != nil {
+		c2, cancel2 := context.WithTimeout(ctx, 3*time.Second)
+		ok := opts.Stage2Probe(c2, dialTCP, masqueTarget)
 		cancel2()
-		return FilteredUpstream{}, false
-	}
-	tlsCfg := &tls.Config{ServerName: api.L4ConnectSNI, NextProtos: []string{"h2"}}
-	if opts.TLSConfig != nil {
-		tlsCfg = opts.TLSConfig.Clone()
-		tlsCfg.NextProtos = []string{"h2"}
-	}
-	tlsConn := tls.Client(conn, tlsCfg)
-	if err := tlsConn.HandshakeContext(c2); err != nil {
-		_ = conn.Close()
+		if !ok {
+			return FilteredUpstream{}, false
+		}
+	} else if opts.Probe == nil {
+		c2, cancel2 := context.WithTimeout(ctx, 3*time.Second)
+		conn, err := dialTCP(c2, "tcp", masqueTarget)
+		if err != nil {
+			cancel2()
+			return FilteredUpstream{}, false
+		}
+		tlsCfg := &tls.Config{ServerName: api.L4ConnectSNI, NextProtos: []string{"h2"}}
+		if opts.TLSConfig != nil {
+			tlsCfg = opts.TLSConfig.Clone()
+			tlsCfg.NextProtos = []string{"h2"}
+		}
+		tlsConn := tls.Client(conn, tlsCfg)
+		stopCancel := context.AfterFunc(c2, func() { _ = tlsConn.Close() })
+		if dl, ok := c2.Deadline(); ok {
+			_ = tlsConn.SetDeadline(dl)
+		}
+		if err := tlsConn.HandshakeContext(c2); err != nil {
+			stopCancel()
+			_ = tlsConn.Close()
+			cancel2()
+			return FilteredUpstream{}, false
+		}
+		negProto := tlsConn.ConnectionState().NegotiatedProtocol
+		h2OK := negProto == "h2"
+		if h2OK {
+			// Send RFC 9113 client preface + empty SETTINGS frame; catches proxies
+			// (e.g. port-80 transparent HTTP proxies) that allow CONNECT+TLS then
+			// reset immediately on HTTP/2 application bytes.
+			const h2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+			if _, werr := io.WriteString(tlsConn, h2Preface); werr != nil {
+				h2OK = false
+			} else {
+				var hdr [9]byte
+				if _, rerr := io.ReadFull(tlsConn, hdr[:]); rerr != nil || hdr[3] != 0x04 ||
+					(hdr[5]&0x7f) != 0 || hdr[6] != 0 || hdr[7] != 0 || hdr[8] != 0 {
+					h2OK = false
+				}
+			}
+		}
+		stopCancel()
+		_ = tlsConn.Close()
 		cancel2()
-		return FilteredUpstream{}, false
-	}
-	negProto := tlsConn.ConnectionState().NegotiatedProtocol
-	_ = tlsConn.Close()
-	cancel2()
-	if negProto != "h2" {
-		return FilteredUpstream{}, false
+		if !h2OK {
+			return FilteredUpstream{}, false
+		}
 	}
 
 	return FilteredUpstream{
@@ -378,20 +422,6 @@ func checkOneUpstream(ctx context.Context, raw string, maxRTT time.Duration, loc
 		ProxyEgress: egress,
 		RTT:         rtt,
 	}, true
-}
-
-func isPublicIP(raw string) bool {
-	ip := net.ParseIP(raw)
-	if ip == nil {
-		return false
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-		return false
-	}
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-		return false // CGNAT 100.64.0.0/10
-	}
-	return true
 }
 
 func isRestrictedLoc(loc string) bool {
@@ -453,7 +483,7 @@ func probeTraceTCP(ctx context.Context, dialTCP tcpDialFunc) (v4, v6, colo, loc 
 		return "", "", "", ""
 	}
 	raw := string(b)
-	v4, v6, colo = parseTrace(raw)
+	v4, v6, colo = ParseTrace(raw)
 	return v4, v6, colo, parseTraceLoc(raw)
 }
 
@@ -482,17 +512,27 @@ type chainedWarpDialer struct {
 	closeOnce  sync.Once
 }
 
-func isFatalInitialChainedErr(err error) bool {
+func isAlwaysFatalChainedErr(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "x509:") ||
 		strings.Contains(msg, "tls: access denied") ||
-		strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "general SOCKS server failure") ||
 		strings.Contains(msg, "407 Proxy Authentication Required") ||
-		strings.Contains(msg, "403 Forbidden") ||
+		strings.Contains(msg, "403 Forbidden")
+}
+
+func isFatalInitialChainedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isAlwaysFatalChainedErr(err) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "general SOCKS server failure") ||
 		strings.Contains(msg, "no route to host") ||
 		strings.Contains(msg, "network is unreachable")
 }
@@ -557,7 +597,7 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 			MTU:              1280,
 			AlwaysReconnect:  true,
 			ReconnectDelay:   500 * time.Millisecond,
-			EstablishTimeout: 4 * time.Second,
+			EstablishTimeout: 5 * time.Second,
 			KeepalivePeriod:  30 * time.Second,
 			Device:           api.NewNetstackAdapter(tunDev),
 			// Keep readDevice draining tunDev until Pool closes all tracked conns
@@ -571,15 +611,20 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 				lastErrMu.Lock()
 				lastDialErr = err
 				lastErrMu.Unlock()
-				if !everReady.Load() && isFatalInitialChainedErr(err) {
+				if isAlwaysFatalChainedErr(err) || (!everReady.Load() && isFatalInitialChainedErr(err)) {
 					d.dead.Store(true)
 					fatalOnce.Do(func() { close(fatalCh) })
+					cancel()
 					return true
 				}
 				return false
 			},
 			OnUnavailable: func() {
 				d.ready.Store(false)
+				if outage != nil {
+					outage.Stop()
+					outage = nil
+				}
 				if tctx.Err() == nil {
 					outage = time.AfterFunc(30*time.Second, func() {
 						d.dead.Store(true)
@@ -616,9 +661,9 @@ func newChainedWarpDialer(ctx context.Context, tlsCfg *tls.Config, idn *identity
 		})
 	}()
 
-	waitDur := 4500 * time.Millisecond
+	waitDur := 5500 * time.Millisecond
 	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl) - 3*time.Second; rem > 1500*time.Millisecond && rem < waitDur {
+		if rem := time.Until(dl) - 2*time.Second; rem > 2*time.Second && rem < waitDur {
 			waitDur = rem
 		}
 	}
